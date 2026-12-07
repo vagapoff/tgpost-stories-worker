@@ -1,0 +1,46 @@
+name: story
+on:
+  repository_dispatch:
+    types: [story]
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Ссылка на рилс (тест, всегда без публикации)"
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: story-${{ github.run_id }}
+jobs:
+  story:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: ffmpeg cache
+        id: ff
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg
+          key: ffmpeg-btbn-gpl-v1
+      - name: ffmpeg
+        if: steps.ff.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/ffmpeg
+          curl -sSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz | tar -xJ -C ~/ffmpeg --strip-components=2 --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
+      - name: tools
+        run: |
+          echo "$HOME/ffmpeg" >> "$GITHUB_PATH"
+          python3 -m pip install -q -U "yt-dlp[default]" curl_cffi requests
+      - name: worker
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+        run: python3 worker.py
+      - name: result
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: story-test
+          path: out/story.mp4
+          retention-days: 1
+          if-no-files-found: ignore
