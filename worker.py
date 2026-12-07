@@ -211,6 +211,8 @@ def main():
             raise Fail("перекодирование не прошло проверку")
         if dry:
             log("DRY-RUN: postStory пропущен")
+            notify(f"Тестовый режим: видео готово ({size / 1048576:.1f} МБ, {dur:.0f} с, H.265 720×1280), "
+                   "но в истории НЕ выложено.")
             return
         has_audio = any(s["codec_type"] == "audio" for s in info["streams"])
         content = {"type": "video", "video": "attach://story", "duration": round(min(dur, 60), 2)}
