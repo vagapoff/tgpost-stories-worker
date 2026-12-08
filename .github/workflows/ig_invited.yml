@@ -2,6 +2,7 @@ name: ig-invited
 on:
   push:
     branches: [ig-requests]
+  workflow_dispatch:
 permissions:
   contents: write
 concurrency:
@@ -13,6 +14,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - run: python3 -m pip install -q requests cryptography
       - name: notify invited
         env:
