@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Автодубль активных сторис Instagram -> истории Telegram.
+
+Запуск по расписанию (GitHub Actions, каждые 15 минут).
+Аккаунты берутся из секрета IG_ACCOUNTS (JSON):
+  [{"name": "rustam", "ig_token": "...", "bc": "<business_connection_id>",
+    "chat_id": 140029, "period": 172800}]
+Пока IG_ACCOUNTS нет — скрипт ничего не делает и завершается успешно.
+
+Дедуп: файл state/seen.json в ветке ig-state (его сохраняет workflow).
+Первый запуск для аккаунта только запоминает текущие сторис, ничего не выкладывает
+(чтобы не продублировать старые).
+Публикация только если IG_SYNC_LIVE=1; иначе тестовый режим: готовит файл, не публикует.
+Токен Instagram продлевается (refresh_access_token), новый кладётся в секрет IG_ACCOUNTS.
+Значения токенов и id маскируются в логах: репозиторий публичный.
+"""
+import json, os, sys, time
+from base64 import b64encode
+
+import requests
+from nacl import encoding, public
+
+from story_lib import TG, Fail, ok_file, kind_of, prepare_video, prepare_photo, post_story
+
+IG = "https://graph.instagram.com"
+REPO = os.environ.get("GITHUB_REPOSITORY", "vagapoff/tgpost-stories-worker")
+STATE = "state/seen.json"
+LIVE = os.environ.get("IG_SYNC_LIVE") == "1"
+KEEP_SEC = 3 * 24 * 3600
+REFRESH_EVERY = 7 * 24 * 3600
+os.makedirs("out", exist_ok=True)
+
+
+def log(m):
+    print(m, flush=True)
+
+
+def mask(v):
+    if v not in (None, ""):
+        print(f"::add-mask::{v}", flush=True)
+
+
+accounts = json.loads(os.environ.get("IG_ACCOUNTS") or "[]")
+for a in accounts:
+    mask(a.get("ig_token"))
+    mask(a.get("bc"))
+    mask(a.get("chat_id"))
+
+tg = TG(os.environ.get("TG_BOT_TOKEN", ""))
+
+
+def load_state():
+    try:
+        return json.load(open(STATE))
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    json.dump(st, open(STATE, "w"), ensure_ascii=False, indent=1, sort_keys=True)
+
+
+def ig_get(path, token, **params):
+    r = requests.get(f"{IG}/{path}", params={**params, "access_token": token}, timeout=40)
+    try:
+        j = r.json()
+    except Exception:
+        j = {"error": {"message": f"HTTP {r.status_code}"}}
+    if r.status_code != 200 or "error" in j:
+        raise Fail("Instagram: " + str((j.get("error") or {}).get("message", r.status_code))[:200])
+    return j
+
+
+def list_stories(token):
+    items, after = [], None
+    for _ in range(5):
+        params = {"fields": "id,media_type,media_url,thumbnail_url,permalink,timestamp"}
+        if after:
+            params["after"] = after
+        j = ig_get("me/stories", token, **params)
+        items += j.get("data") or []
+        after = ((j.get("paging") or {}).get("cursors") or {}).get("after")
+        if not after or not (j.get("paging") or {}).get("next"):
+            break
+    return items
+
+
+def refresh_token(token):
+    j = ig_get("refresh_access_token", token, grant_type="ig_refresh_token")
+    return j.get("access_token"), int(j.get("expires_in") or 0)
+
+
+def put_secret(name, value):
+    """Обновить секрет Actions через GitHub API (нужен GH_SECRETS_PAT: Secrets RW)."""
+    pat = os.environ.get("GH_SECRETS_PAT")
+    if not pat:
+        return False
+    h = {"Authorization": f"Bearer {pat}", "Accept": "application/vnd.github+json",
+         "X-GitHub-Api-Version": "2022-11-28"}
+    k = requests.get(f"https://api.github.com/repos/{REPO}/actions/secrets/public-key", headers=h, timeout=30).json()
+    sealed = public.SealedBox(public.PublicKey(k["key"].encode(), encoding.Base64Encoder())).encrypt(value.encode())
+    r = requests.put(f"https://api.github.com/repos/{REPO}/actions/secrets/{name}", headers=h, timeout=30,
+                     json={"encrypted_value": b64encode(sealed).decode(), "key_id": k["key_id"]})
+    return r.status_code in (201, 204)
+
+
+def notify(chat_id, text):
+    if chat_id and tg.token:
+        tg.call("sendMessage", {"chat_id": chat_id, "text": text})
+
+
+def download(url, dst):
+    r = requests.get(url, timeout=120)
+    with open(dst, "wb") as f:
+        f.write(r.content)
+    return ok_file(dst, 1000)
+
+
+def process(acc, st, now):
+    name = acc.get("name") or "acc"
+    token = acc.get("ig_token")
+    if not token:
+        log(f"[{name}] нет токена Instagram")
+        return False
+    a_st = st.setdefault(name, {"seen": {}, "initialized": False, "refreshed_at": 0})
+    stories = list_stories(token)
+    log(f"[{name}] активных сторис: {len(stories)}")
+    changed = False
+
+    if not a_st.get("initialized"):
+        for s in stories:
+            a_st["seen"][s["id"]] = now
+        a_st["initialized"] = True
+        log(f"[{name}] первый запуск: запомнил {len(stories)} текущих сторис, ничего не выкладываю")
+        changed = True
+    else:
+        for s in sorted(stories, key=lambda x: x.get("timestamp") or ""):
+            sid = s["id"]
+            if sid in a_st["seen"]:
+                continue
+            mu = s.get("media_url")
+            if not mu:
+                a_st["seen"][sid] = now
+                changed = True
+                log(f"[{name}] у сторис нет media_url (музыка с авторскими правами?) — пропускаю")
+                notify(acc.get("chat_id"),
+                       "Новая сторис в Instagram есть, но Instagram не отдал файл (обычно из-за музыки с авторскими правами). "
+                       "Сохрани её в Instagram и пришли мне файлом — выложу в истории Telegram.")
+                continue
+            live = LIVE and bool(acc.get("bc"))
+            if not live and sid in a_st.get("dry_done", {}):
+                continue
+            src = "out/ig_src.bin"
+            if not download(mu, src):
+                log(f"[{name}] файл сторис не скачался, повторю позже")
+                continue
+            kind = "photo" if s.get("media_type") == "IMAGE" else kind_of(src)
+            if kind == "photo":
+                dst, meta = "out/ig_story.jpg", prepare_photo(src, "out/ig_story.jpg")
+                desc = "фото 1080×1920"
+            else:
+                dst, meta = "out/ig_story.mp4", prepare_video(src, "out/ig_story.mp4")
+                desc = f"видео {meta['duration']:.0f} с, H.265 720×1280"
+            if live:
+                j = post_story(tg, acc["bc"], int(acc.get("period") or 172800), dst, meta)
+                if not j.get("ok"):
+                    log(f"[{name}] postStory failed: " + str(j.get("description"))[:160])
+                    continue  # не помечаем — повторим в следующий запуск
+                log(f"[{name}] опубликовано: {desc}")
+                notify(acc.get("chat_id"), f"Сторис из Instagram продублирована в твои истории Telegram ✅ ({desc}).")
+                a_st["seen"][sid] = now
+                changed = True
+            else:
+                # Тест: не помечаем — при включении боевого режима сторис ещё в пределах 24 ч продублируется.
+                a_st.setdefault("dry_done", {})[sid] = now
+                changed = True
+                log(f"[{name}] ТЕСТ: {desc} готово, в истории НЕ выложено")
+                continue
+
+    # чистка старых id
+    old = [k for k, t in a_st["seen"].items() if now - int(t) > KEEP_SEC]
+    for k in old:
+        del a_st["seen"][k]
+    dd = a_st.get("dry_done", {})
+    for k in [k for k, t in dd.items() if now - int(t) > KEEP_SEC]:
+        del dd[k]
+    changed = changed or bool(old)
+
+    # продление токена раз в неделю (токен живёт 60 дней, продлевать можно после 24 ч)
+    if now - int(a_st.get("refreshed_at") or 0) > REFRESH_EVERY:
+        try:
+            new, exp = refresh_token(token)
+            if new:
+                mask(new)
+                acc["ig_token"] = new
+                a_st["refreshed_at"] = now
+                a_st["token_expires_at"] = now + exp
+                changed = True
+                acc["_token_changed"] = True
+                log(f"[{name}] токен продлён на {exp // 86400} дн.")
+        except Fail as e:
+            log(f"[{name}] продлить токен не вышло: {e}")
+    return changed
+
+
+def main():
+    if not accounts:
+        log("IG_ACCOUNTS не задан — автодубль не настроен, выходим")
+        return
+    st = load_state()
+    now = int(time.time())
+    changed = False
+    token_changed = False
+    for acc in accounts:
+        try:
+            changed = process(acc, st, now) or changed
+        except Fail as e:
+            log(f"[{acc.get('name')}] ошибка: {e}")
+        token_changed = token_changed or bool(acc.pop("_token_changed", False))
+    if changed:
+        save_state(st)
+    if token_changed:
+        ok = put_secret("IG_ACCOUNTS", json.dumps(accounts, ensure_ascii=False))
+        log("секрет IG_ACCOUNTS обновлён" if ok else "не смог обновить секрет IG_ACCOUNTS (нет GH_SECRETS_PAT?)")
+
+
+if __name__ == "__main__":
+    main()

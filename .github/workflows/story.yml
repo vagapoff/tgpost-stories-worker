@@ -41,6 +41,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: story-test
-          path: out/story.mp4
+          path: |
+            out/story.mp4
+            out/story.jpg
           retention-days: 1
           if-no-files-found: ignore

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Воркер tgpost: рилс -> история Telegram.
+"""Воркер tgpost: рилс / видеофайл / фото -> история Telegram.
 
 Вход: событие repository_dispatch (type=story) с client_payload
   {chat_id, bc, url | file_id, period, dry}
@@ -8,17 +8,14 @@
 """
 import json, os, re, subprocess, sys, time, http.cookiejar, urllib.parse, urllib.request
 
-import requests
+from story_lib import TG, Fail, ok_file, probe, kind_of, prepare_video, prepare_photo, post_story
 
-API = "https://api.telegram.org"
-TOKEN = os.environ.get("TG_BOT_TOKEN", "")
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
-MAX_BYTES = 30 * 1024 * 1024
-MAX_SEC = 59.5
 PERIODS = {21600, 43200, 86400, 172800}
 os.makedirs("out", exist_ok=True)
-SRC = "out/src.mp4"
-DST = "out/story.mp4"
+SRC = "out/src.bin"
+DST_VIDEO = "out/story.mp4"
+DST_PHOTO = "out/story.jpg"
 
 
 def mask(v):
@@ -44,32 +41,16 @@ file_id = p.get("file_id")
 period = int(p.get("period") or 172800)
 if period not in PERIODS:
     period = 172800
-dry = bool(p.get("dry")) or not bc or not TOKEN
-
-
-def tg(method, data=None, files=None, timeout=60):
-    r = requests.post(f"{API}/bot{TOKEN}/{method}", data=data, files=files, timeout=timeout)
-    try:
-        j = r.json()
-    except Exception:
-        j = {"ok": False, "description": f"HTTP {r.status_code}"}
-    return j
+tg = TG(os.environ.get("TG_BOT_TOKEN", ""))
+dry = bool(p.get("dry")) or not bc or not tg.token
 
 
 def notify(text):
-    if not chat_id or not TOKEN:
+    if not chat_id or not tg.token:
         log("notify skipped")
         return
-    j = tg("sendMessage", {"chat_id": chat_id, "text": text})
+    j = tg.call("sendMessage", {"chat_id": chat_id, "text": text})
     log(f"notify ok={j.get('ok')}")
-
-
-class Fail(Exception):
-    pass
-
-
-def ok_file(path):
-    return os.path.exists(path) and os.path.getsize(path) > 50_000
 
 
 def http_get(u, data=None, headers=None, opener=None):
@@ -128,15 +109,10 @@ def via_embed():
 
 def download():
     if file_id:
-        if not TOKEN:
+        if not tg.token:
             raise Fail("нет токена для файла")
-        j = tg("getFile", {"file_id": file_id})
-        if not j.get("ok"):
-            raise Fail("getFile: " + str(j.get("description"))[:120])
-        fp = j["result"]["file_path"]
-        r = requests.get(f"{API}/file/bot{TOKEN}/{fp}", timeout=120)
-        open(SRC, "wb").write(r.content)
-        if not ok_file(SRC):
+        tg.download_file(file_id, SRC)
+        if not ok_file(SRC, 1000):
             raise Fail("файл не скачался")
         return "telegram"
     if not shortcode(url):
@@ -155,73 +131,27 @@ def download():
     raise Fail("Instagram не отдал видео | " + " | ".join(errors))
 
 
-def probe(path):
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                        "stream=codec_type,codec_name,codec_tag_string,width,height:format=duration,size",
-                        "-of", "json", path], capture_output=True, text=True)
-    return json.loads(r.stdout or "{}")
-
-
-def encode(maxrate_k):
-    vf = ("scale=720:1280:force_original_aspect_ratio=decrease,"
-          "pad=720:1280:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=30,format=yuv420p")
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", SRC, "-t", str(MAX_SEC),
-           "-map", "0:v:0", "-map", "0:a:0?", "-vf", vf,
-           "-c:v", "libx265", "-preset", "fast", "-crf", "26",
-           "-maxrate", f"{maxrate_k}k", "-bufsize", f"{maxrate_k * 2}k",
-           "-x265-params", "keyint=30:min-keyint=30:scenecut=0:open-gop=0:log-level=error",
-           "-force_key_frames", "expr:gte(t,n_forced*1)",
-           "-tag:v", "hvc1", "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100",
-           "-movflags", "+faststart", DST]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=480)
-    if r.returncode != 0 or not ok_file(DST):
-        raise Fail("ffmpeg: " + (r.stderr or "")[-200:])
-
-
-def keyframes_ok(path):
-    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-skip_frame", "nokey",
-                        "-show_entries", "frame=pts_time", "-of", "csv=p=0", path],
-                       capture_output=True, text=True)
-    ts = [float(x) for x in r.stdout.split() if x.strip()]
-    gaps = [b - a for a, b in zip(ts, ts[1:])]
-    return len(ts), (max(gaps) if gaps else 0)
-
-
 def main():
     t0 = time.time()
     try:
         method = download()
-        src = probe(SRC)
-        log(f"downloaded via {method}: {os.path.getsize(SRC)} bytes, "
-            f"duration {src.get('format', {}).get('duration')}")
-        for rate in (3500, 2200, 1400):
-            encode(rate)
-            if os.path.getsize(DST) <= MAX_BYTES:
-                break
+        kind = kind_of(SRC)
+        log(f"downloaded via {method}: {os.path.getsize(SRC)} bytes, kind {kind}")
+        if kind == "photo":
+            dst = DST_PHOTO
+            meta = prepare_photo(SRC, dst)
+            desc = f"фото {meta['size'] / 1048576:.1f} МБ, 1080×1920"
         else:
-            raise Fail("не удалось ужать до 30 МБ")
-        info = probe(DST)
-        v = next(s for s in info["streams"] if s["codec_type"] == "video")
-        dur = float(info["format"]["duration"])
-        n, gap = keyframes_ok(DST)
-        size = os.path.getsize(DST)
-        log(f"encoded: {v['codec_name']}/{v.get('codec_tag_string')} {v['width']}x{v['height']} "
-            f"{dur:.1f}s {size} bytes, keyframes {n}, max gap {gap:.2f}s, {time.time() - t0:.0f}s total")
-        if v["codec_name"] != "hevc" or (v["width"], v["height"]) != (720, 1280) or gap > 1.05:
-            raise Fail("перекодирование не прошло проверку")
+            dst = DST_VIDEO
+            meta = prepare_video(SRC, dst)
+            desc = (f"видео {meta['size'] / 1048576:.1f} МБ, {meta['duration']:.0f} с, H.265 720×1280")
+            log(f"encoded: {meta['codec']} keyframes {meta['keyframes']}, max gap {meta['gap']:.2f}s")
+        log(f"prepared: {desc}, {time.time() - t0:.0f}s total")
         if dry:
             log("DRY-RUN: postStory пропущен")
-            notify(f"Тестовый режим: видео готово ({size / 1048576:.1f} МБ, {dur:.0f} с, H.265 720×1280), "
-                   "но в истории НЕ выложено.")
+            notify(f"Тестовый режим: {desc} готово, но в истории НЕ выложено.")
             return
-        has_audio = any(s["codec_type"] == "audio" for s in info["streams"])
-        content = {"type": "video", "video": "attach://story", "duration": round(min(dur, 60), 2)}
-        if not has_audio:
-            content["is_animation"] = True
-        with open(DST, "rb") as f:
-            j = tg("postStory", {"business_connection_id": bc, "active_period": period,
-                                 "content": json.dumps(content)},
-                   files={"story": ("story.mp4", f, "video/mp4")}, timeout=180)
+        j = post_story(tg, bc, period, dst, meta)
         if not j.get("ok"):
             d = str(j.get("description"))
             log("postStory failed")
@@ -235,12 +165,15 @@ def main():
         notify(f"Готово ✅ История вышла и будет видна {hours} ч.")
     except Fail as e:
         log("FAIL " + str(e)[:400])
-        if "Instagram" in str(e):
+        s = str(e)
+        if "20 МБ" in s:
+            notify("Файл больше 20 МБ — такой бот скачать не может. Пришли файл поменьше или ссылку на рилс.")
+        elif "Instagram" in s:
             notify("Не получилось скачать рилс из Instagram 😕 Пришли сам видеофайл (до 20 МБ) прямо сюда — выложу его.")
-        elif "не ссылка" in str(e):
-            notify("Это не похоже на ссылку на рилс Instagram. Пришли ссылку вида instagram.com/reel/… или видеофайл.")
+        elif "не ссылка" in s:
+            notify("Это не похоже на ссылку на рилс Instagram. Пришли ссылку вида instagram.com/reel/…, видео или фото.")
         else:
-            notify("Не получилось подготовить видео 😕 Попробуй другой ролик или пришли файл.")
+            notify("Не получилось подготовить файл 😕 Попробуй другой ролик или пришли файл.")
         sys.exit(1)
 
 

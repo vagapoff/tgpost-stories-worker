@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Подключение Instagram</title>
+<style>
+  body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;max-width:520px;margin:40px auto;padding:0 16px;color:#111}
+  .code{font:600 18px ui-monospace,Menlo,monospace;background:#f2f2f2;padding:12px;border-radius:10px;word-break:break-all;user-select:all}
+  a.btn{display:inline-block;margin-top:16px;background:#2aabee;color:#fff;text-decoration:none;padding:12px 18px;border-radius:10px}
+  .muted{color:#666;font-size:14px}
+</style>
+</head>
+<body>
+<h2 id="t">Подключение Instagram</h2>
+<p id="p">Загрузка…</p>
+<div id="c" class="code" hidden></div>
+<a id="b" class="btn" href="https://t.me/tgp0st_bot" hidden>Вернуться в бот</a>
+<p class="muted">Код одноразовый и действует 1 час. Мы не получаем твой пароль от Instagram.</p>
+<script>
+  // Instagram возвращает ?code=...&state=...  (или ?error=...). Код из адреса
+  // показываем человеку с приставкой, чтобы он отправил его боту: у бота нет
+  // публичного HTTP-адреса для приёма редиректа, а сервер мы не используем.
+  var q = new URLSearchParams(location.search);
+  var code = (q.get('code') || '').replace(/#_$/, '');
+  var t = document.getElementById('t'), p = document.getElementById('p'),
+      c = document.getElementById('c'), b = document.getElementById('b');
+  if (q.get('error')) {
+    p.textContent = 'Доступ не выдан. Вернись в бот и попробуй ещё раз.';
+    b.hidden = false;
+  } else if (code) {
+    p.textContent = 'Скопируй код ниже и отправь его боту @tgp0st_bot одним сообщением:';
+    c.textContent = 'igcode:' + code;
+    c.hidden = false;
+    b.hidden = false;
+    history.replaceState(null, '', location.pathname);
+  } else {
+    p.textContent = 'Здесь появится код после входа в Instagram по кнопке «Подключить Instagram» в боте.';
+  }
+</script>
+</body>
+</html>
