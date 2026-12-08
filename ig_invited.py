@@ -55,22 +55,36 @@ def main():
     if not q:
         log("очередь не прочиталась")
         return
-    todo = [x for x in q.get("requests") or [] if x.get("status") == "invited" and not x.get("invited_notified")]
-    if not todo:
-        log("новых отметок invited нет")
-        return
-    for x in todo:
+    changed = False
+    for x in q.get("requests") or []:
+        if x.get("status") != "invited":
+            continue
         nick = x.get("ig_username")
-        if x.get("owner_msg_id"):
-            tg("editMessageText", chat_id=OWNER_CHAT, message_id=x["owner_msg_id"],
-               text=f"Новая заявка: @{nick} — добавлено ✅",
-               reply_markup={"inline_keyboard": [[{"text": "Добавить в Meta", "url": META_ROLES_URL}]]})
-        tg("sendMessage", chat_id=x.get("chat_id") or x.get("tg_user_id"), text=INVITED_TEXT,
-           reply_markup={"inline_keyboard": [[{"text": "Подключить Instagram", "callback_data": "igc"}]]})
-        x["invited_notified"] = True
-        log("отметка invited обработана")
-    q["updated_at"] = int(time.time())
-    log(f"очередь записана: {save(q, sha)}")
+        # 1) сообщение Рустама: меняем на «@ник — добавлено ✅» без кнопок (повторяем, пока не получится)
+        if not x.get("owner_edited"):
+            if x.get("owner_msg_id"):
+                r = tg("editMessageText", chat_id=OWNER_CHAT, message_id=x["owner_msg_id"],
+                       text=f"@{nick} — добавлено ✅", reply_markup={"inline_keyboard": []})
+                desc = str(r.get("description") or "")
+                log(f"правка сообщения Рустама: ok={r.get('ok')} {desc[:120]}")
+                if r.get("ok") or "message is not modified" in desc:
+                    x["owner_edited"] = True
+                    changed = True
+            else:
+                log("правка сообщения Рустама: нет owner_msg_id")
+        # 2) инструкция человеку: один раз
+        if not x.get("invited_notified"):
+            r = tg("sendMessage", chat_id=x.get("chat_id") or x.get("tg_user_id"), text=INVITED_TEXT,
+                   reply_markup={"inline_keyboard": [[{"text": "Подключить Instagram", "callback_data": "igc"}]]})
+            log(f"сообщение человеку: ok={r.get('ok')} {str(r.get('description') or '')[:120]}")
+            if r.get("ok"):
+                x["invited_notified"] = True
+                changed = True
+    if changed:
+        q["updated_at"] = int(time.time())
+        log(f"очередь записана: {save(q, sha)}")
+    else:
+        log("изменений нет")
 
 
 if __name__ == "__main__":
