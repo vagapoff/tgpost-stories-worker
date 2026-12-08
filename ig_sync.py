@@ -4,7 +4,10 @@
 Запуск по расписанию (GitHub Actions, каждые 15 минут).
 Аккаунты берутся из секрета IG_ACCOUNTS (JSON):
   [{"name": "rustam", "ig_token": "...", "bc": "<business_connection_id>",
-    "chat_id": 140029, "period": 172800}]
+    "chat_id": 140029, "period": 172800, "ig_user_id": "1784..."}]
+Если задан ig_user_id — токен системного пользователя Meta (SUAT, начинается на EAG, бессрочный):
+запросы идут на graph.facebook.com/{ver}/{ig_user_id}/stories, продлевать токен не нужно.
+Без ig_user_id — прежний режим (токен Instagram Login, graph.instagram.com/me/stories, продление раз в неделю).
 Пока IG_ACCOUNTS нет — скрипт ничего не делает и завершается успешно.
 
 Дедуп: файл state/seen.json в ветке ig-state (его сохраняет workflow).
@@ -23,6 +26,7 @@ from nacl import encoding, public
 from story_lib import TG, Fail, ok_file, kind_of, prepare_video, prepare_photo, post_story
 
 IG = "https://graph.instagram.com"
+FB = "https://graph.facebook.com/v21.0"
 REPO = os.environ.get("GITHUB_REPOSITORY", "vagapoff/tgpost-stories-worker")
 STATE = "state/seen.json"
 LIVE = os.environ.get("IG_SYNC_LIVE") == "1"
@@ -44,6 +48,7 @@ accounts = json.loads(os.environ.get("IG_ACCOUNTS") or "[]")
 for a in accounts:
     mask(a.get("ig_token"))
     mask(a.get("bc"))
+    mask(a.get("ig_user_id"))
     mask(a.get("chat_id"))
 
 tg = TG(os.environ.get("TG_BOT_TOKEN", ""))
@@ -61,8 +66,8 @@ def save_state(st):
     json.dump(st, open(STATE, "w"), ensure_ascii=False, indent=1, sort_keys=True)
 
 
-def ig_get(path, token, **params):
-    r = requests.get(f"{IG}/{path}", params={**params, "access_token": token}, timeout=40)
+def ig_get(path, token, base=IG, **params):
+    r = requests.get(f"{base}/{path}", params={**params, "access_token": token}, timeout=40)
     try:
         j = r.json()
     except Exception:
@@ -72,13 +77,16 @@ def ig_get(path, token, **params):
     return j
 
 
-def list_stories(token):
+def list_stories(token, ig_user_id=None):
     items, after = [], None
     for _ in range(5):
         params = {"fields": "id,media_type,media_url,thumbnail_url,permalink,timestamp"}
         if after:
             params["after"] = after
-        j = ig_get("me/stories", token, **params)
+        if ig_user_id:  # SUAT: Graph API Facebook, сторис по id Instagram-аккаунта
+            j = ig_get(f"{ig_user_id}/stories", token, base=FB, **params)
+        else:
+            j = ig_get("me/stories", token, **params)
         items += j.get("data") or []
         after = ((j.get("paging") or {}).get("cursors") or {}).get("after")
         if not after or not (j.get("paging") or {}).get("next"):
@@ -124,7 +132,8 @@ def process(acc, st, now):
         log(f"[{name}] нет токена Instagram")
         return False
     a_st = st.setdefault(name, {"seen": {}, "initialized": False, "refreshed_at": 0})
-    stories = list_stories(token)
+    ig_user_id = str(acc.get("ig_user_id") or "") or None
+    stories = list_stories(token, ig_user_id)
     log(f"[{name}] активных сторис: {len(stories)}")
     changed = False
 
@@ -188,7 +197,8 @@ def process(acc, st, now):
     changed = changed or bool(old)
 
     # продление токена раз в неделю (токен живёт 60 дней, продлевать можно после 24 ч)
-    if now - int(a_st.get("refreshed_at") or 0) > REFRESH_EVERY:
+    # SUAT (есть ig_user_id) бессрочный — продлевать не нужно
+    if not ig_user_id and now - int(a_st.get("refreshed_at") or 0) > REFRESH_EVERY:
         try:
             new, exp = refresh_token(token)
             if new:
