@@ -40,7 +40,7 @@ jobs:
       - name: tools
         run: |
           echo "$HOME/ffmpeg" >> "$GITHUB_PATH"
-          python3 -m pip install -q requests pynacl
+          python3 -m pip install -q -U "yt-dlp[default]" curl_cffi requests pynacl
       - name: sync
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}

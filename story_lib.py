@@ -126,7 +126,7 @@ def keyframes_ok(path):
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-skip_frame", "nokey",
                         "-show_entries", "frame=pts_time", "-of", "csv=p=0", path],
                        capture_output=True, text=True)
-    ts = [float(x) for x in r.stdout.split() if x.strip()]
+    ts = [float(x) for x in r.stdout.replace(",", " ").split() if x.strip()]  # ffprobe 6.x пишет «0.000000,»
     gaps = [b - a for a, b in zip(ts, ts[1:])]
     return len(ts), (max(gaps) if gaps else 0)
 

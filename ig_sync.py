@@ -17,7 +17,7 @@
 Токен Instagram продлевается (refresh_access_token), новый кладётся в секрет IG_ACCOUNTS.
 Значения токенов и id маскируются в логах: репозиторий публичный.
 """
-import json, os, sys, time
+import json, os, re, subprocess, sys, time
 from base64 import b64encode
 
 import requests
@@ -81,7 +81,7 @@ def ig_get(path, token, base=IG, **params):
 def list_stories(token, ig_user_id=None):
     items, after = [], None
     for _ in range(5):
-        params = {"fields": "id,media_type,media_url,thumbnail_url,permalink,timestamp"}
+        params = {"fields": "id,media_type,media_url,thumbnail_url,permalink,shortcode,timestamp"}
         if after:
             params["after"] = after
         if ig_user_id:  # SUAT: Graph API Facebook, сторис по id Instagram-аккаунта
@@ -126,6 +126,43 @@ def download(url, dst):
     return ok_file(dst, 1000)
 
 
+
+def shortcode_of(story):
+    sc = story.get("shortcode")
+    if sc:
+        return sc
+    m = re.search(r"instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", story.get("permalink") or "")
+    return m.group(1) if m else None
+
+
+def fallback_download(story, dst):
+    """Запасной способ: API не отдал media_url (обычно музыка с авторскими правами).
+    Качаем публичную копию по shortcode: https://www.instagram.com/p/<shortcode>/ ."""
+    sc = shortcode_of(story)
+    if not sc or not re.fullmatch(r"[A-Za-z0-9_-]+", sc):
+        return None, "нет shortcode"
+    url = f"https://www.instagram.com/p/{sc}/"
+    errors = []
+    # Только одиночные форматы «видео+звук в одном файле» (b): при склейке yt-dlp дописывает .mp4 к имени.
+    for name, extra, fmt in (("yt-dlp", [], "b"),
+                             ("yt-dlp-chrome", ["--impersonate", "chrome"], "b"),
+                             ("yt-dlp-mp4", [], "b[ext=mp4]/b")):
+        for f in (dst, dst + ".mp4", dst + ".part"):
+            if os.path.exists(f):
+                os.remove(f)
+        try:
+            r = subprocess.run(["yt-dlp", "-q", "--no-warnings", "--no-playlist", *extra,
+                                "-f", fmt, "-o", dst, url],
+                               capture_output=True, text=True, timeout=150)
+            err = (r.stderr or "").strip().splitlines()[-1][:120] if (r.stderr or "").strip() else "no file"
+        except Exception as e:
+            err = str(e)[:120]
+        if ok_file(dst, 1000):
+            return name, None
+        errors.append(f"{name}: {err}")
+    return None, "; ".join(errors)
+
+
 def process(acc, st, now):
     name = acc.get("name") or "acc"
     token = acc.get("ig_token")
@@ -164,22 +201,30 @@ def process(acc, st, now):
             sid = s["id"]
             if sid in a_st["seen"]:
                 continue
-            mu = s.get("media_url")
-            if not mu:
-                a_st["seen"][sid] = now
-                changed = True
-                log(f"[{name}] у сторис нет media_url (музыка с авторскими правами?) — пропускаю")
-                notify(acc.get("chat_id"),
-                       "Новая сторис в Instagram есть, но Instagram не отдал файл (обычно из-за музыки с авторскими правами). "
-                       "Сохрани её в Instagram и пришли мне файлом — выложу в истории Telegram.")
-                continue
             live = live_acc and bool(acc.get("bc"))
             if not live and sid in a_st.get("dry_done", {}):
                 continue
             src = "out/ig_src.bin"
-            if not download(mu, src):
-                log(f"[{name}] файл сторис не скачался, повторю позже")
-                continue
+            mu = s.get("media_url")
+            got = bool(mu) and download(mu, src)
+            via = "API" if got else None
+            if not got:
+                why = "нет media_url (музыка с авторскими правами?)" if not mu else "media_url не скачался"
+                log(f"[{name}] {why} — пробую запасной способ (публичная копия по shortcode)")
+                via, err = fallback_download(s, src)
+                if not via:
+                    # Не помечаем seen: повторим в следующий запуск. Рустаму пишем один раз на сторис.
+                    log(f"[{name}] запасной способ не сработал: {err}")
+                    fn = a_st.setdefault("fallback_notified", {})
+                    if sid not in fn:
+                        fn[sid] = now
+                        changed = True
+                        notify(acc.get("chat_id"),
+                               "Новая сторис в Instagram есть, но получить её файл не удалось ни через Instagram, "
+                               "ни запасным способом. Буду пробовать ещё. Если хочешь быстрее — сохрани её в Instagram "
+                               "и пришли мне файлом.")
+                    continue
+                log(f"[{name}] запасной способ сработал ({via})")
             kind = "photo" if s.get("media_type") == "IMAGE" else kind_of(src)
             if kind == "photo":
                 dst, meta = "out/ig_story.jpg", prepare_photo(src, "out/ig_story.jpg")
@@ -210,6 +255,9 @@ def process(acc, st, now):
     dd = a_st.get("dry_done", {})
     for k in [k for k, t in dd.items() if now - int(t) > KEEP_SEC]:
         del dd[k]
+    fn = a_st.get("fallback_notified", {})
+    for k in [k for k, t in fn.items() if now - int(t) > KEEP_SEC]:
+        del fn[k]
     changed = changed or bool(old)
 
     # продление токена раз в неделю (токен живёт 60 дней, продлевать можно после 24 ч)
