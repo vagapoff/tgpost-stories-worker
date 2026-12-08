@@ -139,14 +139,26 @@ def parse_ts(s):
         return 0
 
 
-def list_reels(token, ig_user_id):
-    """Последние публикации аккаунта (одна страница), только REELS."""
+def list_reels(token, ig_user_id, since=0):
+    """Публикации аккаунта, только REELS. Листаем страницы, пока не дойдём до since (не больше 8 страниц)."""
     fields = "id,media_type,media_product_type,is_shared_to_feed,media_url,permalink,shortcode,timestamp"
-    if ig_user_id:
-        j = ig_get(f"{ig_user_id}/media", token, base=FB, fields=fields, limit=25)
-    else:
-        j = ig_get("me/media", token, fields=fields, limit=25)
-    return [m for m in (j.get("data") or []) if m.get("media_product_type") == "REELS"]
+    items, after = [], None
+    for _ in range(8):
+        params = {"fields": fields, "limit": 25}
+        if after:
+            params["after"] = after
+        if ig_user_id:
+            j = ig_get(f"{ig_user_id}/media", token, base=FB, **params)
+        else:
+            j = ig_get("me/media", token, **params)
+        data = j.get("data") or []
+        items += data
+        after = ((j.get("paging") or {}).get("cursors") or {}).get("after")
+        if not after or not (j.get("paging") or {}).get("next") or not data:
+            break
+        if not since or parse_ts(data[-1].get("timestamp")) < since:
+            break
+    return [m for m in items if m.get("media_product_type") == "REELS"]
 
 
 def classify_reel(m):
@@ -237,39 +249,30 @@ def process_stories(acc, a_st, now, label, token, ig_user_id, stories_on):
     return changed
 
 
+REELS_WATCH_SEC = 14 * 24 * 3600  # следим за рилсом не в ленте до 14 дней с публикации
+
+
 def process_reels(acc, a_st, now, label, token, ig_user_id, reels_at):
-    """Новые рилсы из ленты (не пробные), опубликованные после включения перепоста (reels_at)."""
-    media = list_reels(token, ig_user_id)
+    """Правило: рилс появился в ленте -> выкладываем в истории; не в ленте -> не выкладываем и ждём.
+    Рилсы, опубликованные до включения перепоста, не трогаем никогда. Уже выложенные не дублируем."""
+    media = list_reels(token, ig_user_id, since=max(reels_at, now - REELS_WATCH_SEC))
     seen = a_st.setdefault("reels_seen", {})
     changed = False
     if a_st.get("reels_since") != reels_at:
-        # Перепост рилсов включили (или включили заново): всё, что опубликовано раньше, считаем учтённым.
-        for m in media:
-            if parse_ts(m.get("timestamp")) < reels_at:
-                seen[m["id"]] = now
         a_st["reels_since"] = reels_at
         changed = True
         log(f"[{label}] рилсы: перепост включён, старые рилсы не трогаю")
-    picked = 0
     for m in sorted(media, key=lambda x: x.get("timestamp") or ""):
         rid = m["id"]
         ts = parse_ts(m.get("timestamp"))
         if rid in seen:
-            continue
+            continue  # уже выложен
         if ts < reels_at:
-            seen[rid] = now
-            changed = True
-            continue
+            continue  # опубликован до включения перепоста
+        if now - ts > REELS_WATCH_SEC:
+            continue  # 14 дней прошло, в ленте так и не появился
         if classify_reel(m) == "trial":
-            log(f"[{label}] рилс не в ленте (пробный) — пропускаю")
-            if now - ts > 3600:  # час на случай, если признак ленты проставился не сразу
-                seen[rid] = now
-                changed = True
-            continue
-        if now - ts > 172800:  # дольше двух суток не пытаемся
-            seen[rid] = now
-            changed = True
-            continue
+            continue  # не в ленте: ждём, вдруг появится позже (до 14 дней)
         src = "out/ig_src.bin"
         via, err = fetch_source(m, src, label)
         if not via:
@@ -282,8 +285,7 @@ def process_reels(acc, a_st, now, label, token, ig_user_id, reels_at):
         if publish(acc, label, m, src, "рилс"):
             seen[rid] = now
             changed = True
-            picked += 1
-    old = [k for k, t in seen.items() if now - int(t) > KEEP_SEC]
+    old = [k for k, t in seen.items() if now - int(t) > 30 * 24 * 3600]
     for k in old:
         del seen[k]
     return changed or bool(old)
