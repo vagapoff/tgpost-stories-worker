@@ -1,0 +1,24 @@
+name: ig-oauth
+on:
+  repository_dispatch:
+    types: [ig_oauth]
+permissions:
+  contents: read
+concurrency:
+  group: ig-oauth
+jobs:
+  exchange:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install -q requests pynacl
+      - name: exchange
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          IG_ACCOUNTS: ${{ secrets.IG_ACCOUNTS }}
+          IG_APP_ID: ${{ secrets.IG_APP_ID }}
+          IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}
+          IG_REDIRECT_URI: ${{ secrets.IG_REDIRECT_URI }}
+          GH_SECRETS_PAT: ${{ secrets.GH_SECRETS_PAT }}
+        run: python3 ig_oauth.py
