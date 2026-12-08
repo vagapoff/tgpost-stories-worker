@@ -43,13 +43,42 @@ def tell(text):
 def fail(msg, user_msg=None):
     log("FAIL " + msg)
     tell("Не получилось подключить Instagram: " + (user_msg or msg))
-    sys.exit(1)
+    sys.exit(0)  # ожидаемая неудача подключения: человеку уже написали, workflow не помечаем упавшим
 
 
 def gh_headers():
     pat = os.environ.get("GH_SECRETS_PAT")
     return {"Authorization": f"Bearer {pat}", "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28"}
+
+
+def _queue_key():
+    from base64 import b64decode as _d
+    k = os.environ.get("IG_QUEUE_KEY", "").strip()
+    return _d(k) if k else None
+
+
+def queue_decode(file_obj):
+    """file_obj — разобранный JSON файла очереди (шифрованный конверт или старый открытый)."""
+    if isinstance(file_obj, dict) and file_obj.get("enc") == "aes-256-gcm":
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        key = _queue_key()
+        if not key:
+            raise ValueError("no IG_QUEUE_KEY")
+        pt = AESGCM(key).decrypt(b64decode(file_obj["iv"]), b64decode(file_obj["data"]), None)
+        return json.loads(pt.decode("utf-8"))
+    return file_obj
+
+
+def queue_encode(q):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    key = _queue_key()
+    if not key:
+        raise ValueError("no IG_QUEUE_KEY")
+    iv = os.urandom(12)
+    ct = AESGCM(key).encrypt(iv, json.dumps(q, ensure_ascii=False).encode("utf-8"), None)
+    env = {"enc": "aes-256-gcm", "iv": b64encode(iv).decode(), "data": b64encode(ct).decode()}
+    return json.dumps(env, indent=1) + "\n"
 
 
 def queue_set_status(tg_user_id, status):
@@ -64,7 +93,7 @@ def queue_set_status(tg_user_id, status):
             return False
         j = r.json()
         try:
-            q = json.loads(b64decode(j.get("content") or "").decode("utf-8"))
+            q = queue_decode(json.loads(b64decode(j.get("content") or "").decode("utf-8")))
         except Exception:
             return False
         hit = False
@@ -77,8 +106,8 @@ def queue_set_status(tg_user_id, status):
             return False
         q["updated_at"] = int(time.time())
         w = requests.put(url, headers=h, timeout=30, json={
-            "message": f"ig-requests: статус → {status}",
-            "content": b64encode((json.dumps(q, ensure_ascii=False, indent=1) + "\n").encode()).decode(),
+            "message": "ig-requests: обновление очереди",
+            "content": b64encode(queue_encode(q).encode()).decode(),
             "branch": QUEUE_BRANCH, "sha": j["sha"]})
         if w.status_code in (200, 201):
             return True

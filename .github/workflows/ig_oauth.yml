@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -m pip install -q requests pynacl
+      - run: python3 -m pip install -q requests pynacl cryptography
       - name: exchange
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -21,4 +21,5 @@ jobs:
           IG_APP_SECRET: ${{ secrets.IG_APP_SECRET }}
           IG_REDIRECT_URI: ${{ secrets.IG_REDIRECT_URI }}
           GH_SECRETS_PAT: ${{ secrets.GH_SECRETS_PAT }}
+          IG_QUEUE_KEY: ${{ secrets.IG_QUEUE_KEY }}
         run: python3 ig_oauth.py
