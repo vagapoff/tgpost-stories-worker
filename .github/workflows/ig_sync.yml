@@ -26,6 +26,11 @@ jobs:
             echo '{}' > state/seen.json
           fi
           cp state/seen.json /tmp/seen.before.json
+          # настройки людей (шифрованная очередь, ветка ig-requests) — только читаем
+          if git ls-remote --exit-code --heads origin ig-requests >/dev/null 2>&1; then
+            git fetch -q origin ig-requests
+            git show origin/ig-requests:requests.json > state/requests.json 2>/dev/null || rm -f state/requests.json
+          fi
       - name: ffmpeg cache
         id: ff
         uses: actions/cache@v4

@@ -89,6 +89,26 @@ def state_key(acc):
     return "u" + hashlib.sha256(basis.encode()).hexdigest()[:10]
 
 
+def load_prefs(path="state/requests.json"):
+    """Настройки людей из шифрованной очереди (ветка ig-requests): {tg_user_id: запись}. Нет файла/ключа — пусто."""
+    try:
+        obj = json.load(open(path))
+        q = decrypt_obj(obj) if isinstance(obj, dict) and obj.get("enc") == "aes-256-gcm" else obj
+        return {str(x.get("tg_user_id")): x for x in (q.get("requests") or []) if x.get("tg_user_id") is not None}
+    except Exception:
+        return {}
+
+
+def user_prefs(acc, prefs):
+    """-> (перепост сторис, перепост рилсов, unix-время включения рилсов).
+    Сторис: по умолчанию вкл. Рилсы: по умолчанию ВЫКЛ у всех. Настройка из бота (очередь) важнее поля записи аккаунта."""
+    p = prefs.get(str(acc.get("tg_user_id") or acc.get("chat_id")), {})
+    stories = p["stories_on"] if "stories_on" in p else acc.get("stories", True)
+    reels = p["reels_on"] if "reels_on" in p else acc.get("reels", False)
+    at = int(p.get("reels_on_at") or acc.get("reels_on_at") or 0)
+    return bool(stories), bool(reels), at
+
+
 def put_secret(name, value):
     """Обновить секрет Actions через GitHub API (нужен GH_SECRETS_PAT: Secrets RW)."""
     from nacl import encoding, public

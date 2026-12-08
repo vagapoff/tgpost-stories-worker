@@ -15,13 +15,13 @@
 Если API не отдал media_url (музыка), файл берётся запасным способом (yt-dlp по shortcode).
 Репозиторий публичный: токены, id, chat_id и ссылки в лог не печатаются, значения маскируются.
 """
-import json, os, re, subprocess, sys, time
+import datetime, json, os, re, subprocess, sys, time
 
 import requests
 
 from ig_common import (log, mask, clean, load_accounts, dump_accounts, is_live, state_key, put_secret,
-                       OWNER_ACCOUNT)
-from story_lib import TG, Fail, ok_file, kind_of, prepare_video, prepare_photo, post_story
+                       load_prefs, user_prefs, OWNER_ACCOUNT)
+from story_lib import TG, Fail, ok_file, probe, kind_of, prepare_video, prepare_photo, post_story, MAX_SEC
 
 IG = "https://graph.instagram.com"
 FB = "https://graph.facebook.com/v21.0"
@@ -29,6 +29,7 @@ STATE = "state/seen.json"
 LIVE = os.environ.get("IG_SYNC_LIVE") == "1"
 KEEP_SEC = 3 * 24 * 3600
 REFRESH_EVERY = 7 * 24 * 3600
+MAX_STORY_SEC = 59  # видео в истории Telegram — до 60 с; рилс длиннее обрезается до первых секунд
 BUDGET_SEC = 9 * 60  # workflow timeout 12 минут: к 9-й останавливаемся и сохраняем состояние
 os.makedirs("out", exist_ok=True)
 
@@ -130,7 +131,165 @@ def fallback_download(story, dst):
     return None, "; ".join(errors)
 
 
-def process(acc, st, now, label):
+def parse_ts(s):
+    """Время из Graph API: 2026-12-08T05:34:39+0000 -> unix."""
+    try:
+        return int(datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z").timestamp())
+    except Exception:
+        return 0
+
+
+def list_reels(token, ig_user_id):
+    """Последние публикации аккаунта (одна страница), только REELS."""
+    fields = "id,media_type,media_product_type,is_shared_to_feed,media_url,permalink,shortcode,timestamp"
+    if ig_user_id:
+        j = ig_get(f"{ig_user_id}/media", token, base=FB, fields=fields, limit=25)
+    else:
+        j = ig_get("me/media", token, fields=fields, limit=25)
+    return [m for m in (j.get("data") or []) if m.get("media_product_type") == "REELS"]
+
+
+def classify_reel(m):
+    """'pick' — рилс в ленте; 'trial' — не в ленте (пробный рилс или опубликован без «Показывать в ленте»).
+    API не даёт отдельного признака пробного рилса: is_shared_to_feed=false у пробных и у рилсов без показа в ленте."""
+    return "trial" if m.get("is_shared_to_feed") is False else "pick"
+
+
+def fetch_source(item, src, label):
+    """Файл сторис/рилса: сначала media_url из API, иначе запасной способ (yt-dlp по shortcode).
+    -> (способ или None, текст ошибки)"""
+    mu = item.get("media_url")
+    if mu and download(mu, src):
+        return "API", None
+    why = "нет media_url (музыка с авторскими правами?)" if not mu else "media_url не скачался"
+    log(f"[{label}] {why} — пробую запасной способ (публичная копия по shortcode)")
+    via, err = fallback_download(item, src)
+    if via:
+        log(f"[{label}] запасной способ сработал ({via})")
+    else:
+        log(f"[{label}] запасной способ не сработал: {err}")
+    return via, err
+
+
+def publish(acc, label, item, src, what):
+    """Перекодировать и выложить в истории Telegram. -> True, если опубликовано."""
+    kind = "photo" if item.get("media_type") == "IMAGE" else kind_of(src)
+    extra = ""
+    if kind == "photo":
+        dst, meta = "out/ig_story.jpg", prepare_photo(src, "out/ig_story.jpg")
+        desc = "фото 1080×1920"
+    else:
+        try:
+            src_dur = float((probe(src).get("format") or {}).get("duration") or 0)
+        except Exception:
+            src_dur = 0
+        dst, meta = "out/ig_story.mp4", prepare_video(src, "out/ig_story.mp4")
+        desc = f"видео {meta['duration']:.0f} с, H.265 720×1280"
+        if what == "рилс" and src_dur > MAX_STORY_SEC + 0.5:
+            extra = f" Рилс длиннее минуты — выложил первые {int(MAX_STORY_SEC)} с."
+    j = post_story(tg, acc["bc"], int(acc.get("period") or 172800), dst, meta)
+    if not j.get("ok"):
+        log(f"[{label}] postStory failed: " + clean(j.get("description"), 120))
+        return False
+    log(f"[{label}] опубликовано ({what}): {desc}" + (" (обрезано до первых секунд)" if extra else ""))
+    who = f" из @{acc.get('name')}" if acc.get("name") else " из Instagram"
+    notify(acc.get("chat_id"), f"{what.capitalize()}{who} продублирован{'а' if what == 'сторис' else ''} в твои истории Telegram ✅ ({desc}).{extra}")
+    return True
+
+
+def process_stories(acc, a_st, now, label, token, ig_user_id, stories_on):
+    stories = list_stories(token, ig_user_id)
+    changed = False
+    if not a_st.get("initialized") or not stories_on:
+        # Первый запуск или «Перепост сторис» выключен: текущие сторис только запоминаем.
+        new = [s for s in stories if s["id"] not in a_st["seen"]]
+        for s in new:
+            a_st["seen"][s["id"]] = now
+        first = not a_st.get("initialized")
+        a_st["initialized"] = True
+        a_st["live_armed"] = True
+        if first:
+            log(f"[{label}] сторис: первый запуск, запомнил {len(stories)}, ничего не выкладываю")
+        elif new:
+            log(f"[{label}] сторис: перепост выключен, запомнил {len(new)}")
+        return first or bool(new)
+    log(f"[{label}] сторис: активных {len(stories)}")
+    for s in sorted(stories, key=lambda x: x.get("timestamp") or ""):
+        sid = s["id"]
+        if sid in a_st["seen"]:
+            continue
+        src = "out/ig_src.bin"
+        via, err = fetch_source(s, src, label)
+        if not via:
+            # Не помечаем seen: повторим в следующий запуск. Человеку пишем один раз на сторис.
+            fn = a_st.setdefault("fallback_notified", {})
+            if sid not in fn:
+                fn[sid] = now
+                changed = True
+                notify(acc.get("chat_id"),
+                       "Новая сторис в Instagram есть, но получить её файл не удалось ни через Instagram, "
+                       "ни запасным способом. Буду пробовать ещё. Если хочешь быстрее — сохрани её в Instagram "
+                       "и пришли мне файлом.")
+            continue
+        if publish(acc, label, s, src, "сторис"):
+            a_st["seen"][sid] = now
+            changed = True
+    return changed
+
+
+def process_reels(acc, a_st, now, label, token, ig_user_id, reels_at):
+    """Новые рилсы из ленты (не пробные), опубликованные после включения перепоста (reels_at)."""
+    media = list_reels(token, ig_user_id)
+    seen = a_st.setdefault("reels_seen", {})
+    changed = False
+    if a_st.get("reels_since") != reels_at:
+        # Перепост рилсов включили (или включили заново): всё, что опубликовано раньше, считаем учтённым.
+        for m in media:
+            if parse_ts(m.get("timestamp")) < reels_at:
+                seen[m["id"]] = now
+        a_st["reels_since"] = reels_at
+        changed = True
+        log(f"[{label}] рилсы: перепост включён, старые рилсы не трогаю")
+    picked = 0
+    for m in sorted(media, key=lambda x: x.get("timestamp") or ""):
+        rid = m["id"]
+        ts = parse_ts(m.get("timestamp"))
+        if rid in seen:
+            continue
+        if ts < reels_at:
+            seen[rid] = now
+            changed = True
+            continue
+        if classify_reel(m) == "trial":
+            log(f"[{label}] рилс не в ленте (пробный) — пропускаю")
+            if now - ts > 3600:  # час на случай, если признак ленты проставился не сразу
+                seen[rid] = now
+                changed = True
+            continue
+        if now - ts > 172800:  # дольше двух суток не пытаемся
+            seen[rid] = now
+            changed = True
+            continue
+        src = "out/ig_src.bin"
+        via, err = fetch_source(m, src, label)
+        if not via:
+            fn = a_st.setdefault("fallback_notified", {})
+            if rid not in fn:
+                fn[rid] = now
+                changed = True
+                notify(acc.get("chat_id"), "Новый рилс в Instagram есть, но получить его файл не удалось. Буду пробовать ещё.")
+            continue
+        if publish(acc, label, m, src, "рилс"):
+            seen[rid] = now
+            changed = True
+            picked += 1
+    old = [k for k, t in seen.items() if now - int(t) > KEEP_SEC]
+    for k in old:
+        del seen[k]
+    return changed or bool(old)
+
+
+def process(acc, st, now, label, prefs):
     token = acc.get("ig_token")
     if not token:
         log(f"[{label}] нет токена Instagram")
@@ -144,59 +303,15 @@ def process(acc, st, now, label):
         log(f"[{label}] режим: тест (публикация выключена), доступ к Instagram есть, активных сторис: {n}")
         return False
 
+    stories_on, reels_on, reels_at = user_prefs(acc, prefs)
     a_st = st.setdefault(state_key(acc), {"seen": {}, "initialized": False, "refreshed_at": 0})
-    stories = list_stories(token, ig_user_id)
-    log(f"[{label}] режим: БОЕВОЙ, активных сторис: {len(stories)}")
-    changed = False
-
-    if not a_st.get("initialized"):
-        for s in stories:
-            a_st["seen"][s["id"]] = now
-        a_st["initialized"] = True
-        a_st["live_armed"] = True
-        log(f"[{label}] первый запуск: запомнил {len(stories)} текущих сторис, ничего не выкладываю")
-        changed = True
-    else:
-        for s in sorted(stories, key=lambda x: x.get("timestamp") or ""):
-            sid = s["id"]
-            if sid in a_st["seen"]:
-                continue
-            src = "out/ig_src.bin"
-            mu = s.get("media_url")
-            got = bool(mu) and download(mu, src)
-            via = "API" if got else None
-            if not got:
-                why = "нет media_url (музыка с авторскими правами?)" if not mu else "media_url не скачался"
-                log(f"[{label}] {why} — пробую запасной способ (публичная копия по shortcode)")
-                via, err = fallback_download(s, src)
-                if not via:
-                    # Не помечаем seen: повторим в следующий запуск. Человеку пишем один раз на сторис.
-                    log(f"[{label}] запасной способ не сработал: {err}")
-                    fn = a_st.setdefault("fallback_notified", {})
-                    if sid not in fn:
-                        fn[sid] = now
-                        changed = True
-                        notify(acc.get("chat_id"),
-                               "Новая сторис в Instagram есть, но получить её файл не удалось ни через Instagram, "
-                               "ни запасным способом. Буду пробовать ещё. Если хочешь быстрее — сохрани её в Instagram "
-                               "и пришли мне файлом.")
-                    continue
-                log(f"[{label}] запасной способ сработал ({via})")
-            kind = "photo" if s.get("media_type") == "IMAGE" else kind_of(src)
-            if kind == "photo":
-                dst, meta = "out/ig_story.jpg", prepare_photo(src, "out/ig_story.jpg")
-                desc = "фото 1080×1920"
-            else:
-                dst, meta = "out/ig_story.mp4", prepare_video(src, "out/ig_story.mp4")
-                desc = f"видео {meta['duration']:.0f} с, H.265 720×1280"
-            j = post_story(tg, acc["bc"], int(acc.get("period") or 172800), dst, meta)
-            if not j.get("ok"):
-                log(f"[{label}] postStory failed: " + clean(j.get("description"), 120))
-                continue  # не помечаем — повторим в следующий запуск
-            log(f"[{label}] опубликовано: {desc}")
-            notify(acc.get("chat_id"), f"Сторис из Instagram продублирована в твои истории Telegram ✅ ({desc}).")
-            a_st["seen"][sid] = now
-            changed = True
+    log(f"[{label}] режим: БОЕВОЙ, перепост сторис: {'вкл' if stories_on else 'выкл'}, рилсов: {'вкл' if reels_on else 'выкл'}")
+    changed = process_stories(acc, a_st, now, label, token, ig_user_id, stories_on)
+    if reels_on and reels_at:
+        try:
+            changed = process_reels(acc, a_st, now, label, token, ig_user_id, reels_at) or changed
+        except Fail as e:
+            log(f"[{label}] рилсы: ошибка: {clean(e)}")
 
     # чистка старых id
     old = [k for k, t in a_st["seen"].items() if now - int(t) > KEEP_SEC]
@@ -243,6 +358,7 @@ def main():
     log(f"аккаунтов: {len(accounts)}, боевой флаг {'включён' if LIVE else 'выключен'}")
 
     st = load_state()
+    prefs = load_prefs()
     now = int(time.time())
     changed = False
     token_changed = False
@@ -253,7 +369,7 @@ def main():
             log(f"лимит времени: обработано {done} из {len(accounts)}, остальные в следующий запуск")
             break
         try:
-            changed = process(acc, st, now, label) or changed
+            changed = process(acc, st, now, label, prefs) or changed
         except Fail as e:
             log(f"[{label}] ошибка: {clean(e)}")
         except Exception as e:  # один сбойный аккаунт не должен ронять остальных
