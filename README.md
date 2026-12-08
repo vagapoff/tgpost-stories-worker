@@ -30,9 +30,18 @@
 Ограничение Instagram (с 30.07.2026): `media_url` не отдаётся для видео с музыкой,
 защищённой авторским правом, — такую сторис автодубль пропускает и сообщает человеку.
 
-## Подключение Instagram тестировщиками (`ig_oauth.py`, workflow `ig-oauth`)
+## Подключение Instagram других людей (`/iglogin` в боте, `ig_oauth.py`)
 
-Страница возврата `docs/ig-connect/index.html` (GitHub Pages) показывает код `igcode:…`,
-человек отправляет его боту, бот шлёт `repository_dispatch` типа `ig_oauth`.
-Воркер меняет код на долгий токен и добавляет аккаунт в `IG_ACCOUNTS`.
-Нужны секреты `IG_APP_ID`, `IG_APP_SECRET`, `IG_REDIRECT_URI`.
+Поток: **Facebook Login for Business с `config_id`** (Instagram API with Unified Login). Ссылка входа:
+`https://www.facebook.com/dialog/oauth?client_id=<APP_ID>&config_id=<CONFIG_ID>&redirect_uri=<REDIRECT>&response_type=code`.
+После входа Meta возвращает на страницу `docs/ig-connect/` код, страница показывает его как `igcode:…`,
+человек присылает его боту, бот шлёт `repository_dispatch` типа `ig_oauth`.
+Воркер меняет код на SUAT (`GET graph.facebook.com/v21.0/oauth/access_token`, нужен `IG_APP_SECRET`),
+берёт id аккаунтов Instagram через `GET /me/assigned_instagram_accounts`, сверяет ник с заявкой,
+проверяет чтение сторис и добавляет запись (`ig_token`, `ig_user_id`, `bc`, `chat_id`) в `IG_ACCOUNTS`
+(нужен `GH_SECRETS_PAT`). Старый обмен через `api.instagram.com` / `graph.instagram.com` убран.
+
+Очередь заявок: ветка `ig-requests`, файл `requests.json`. Запись:
+`{ig_username, chat_id, tg_user_id, tg_username, status: new|invited|done, created_at, updated_at}`.
+Бот добавляет заявку со статусом `new`; тот, кто добавляет тестировщика в Meta, ставит `invited`;
+`ig_oauth` после успешного подключения ставит `done`.

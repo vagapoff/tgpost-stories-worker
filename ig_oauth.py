@@ -1,21 +1,35 @@
 #!/usr/bin/env python3
-"""Обмен кода Business Login for Instagram на долгий токен (60 дней) и сохранение в IG_ACCOUNTS.
+"""Обмен кода Facebook Login for Business (Instagram API with Unified Login) на токен
+системного пользователя бизнес-интеграции (SUAT) и сохранение аккаунта в IG_ACCOUNTS.
 
-Запуск: repository_dispatch type=ig_oauth, client_payload {code, state, chat_id, bc, period}.
-Нужны секреты: IG_APP_ID, IG_APP_SECRET, IG_REDIRECT_URI, GH_SECRETS_PAT (Secrets RW), TG_BOT_TOKEN.
-Сам код и токены маскируются в логах.
+Запуск: repository_dispatch type=ig_oauth,
+client_payload {code, chat_id, tg_user_id, bc, period, ig_username}.
+Нужны секреты: IG_APP_SECRET (секрет приложения Meta), GH_SECRETS_PAT (Secrets RW), TG_BOT_TOKEN.
+IG_APP_ID необязателен (по умолчанию — приложение «Tgpost Stories»).
+Код, токены и id маскируются в логах: репозиторий публичный.
+
+Документация Meta:
+- обмен кода: GET graph.facebook.com/{ver}/oauth/access_token?client_id&client_secret&code
+- id аккаунтов Instagram клиента: GET /me/assigned_instagram_accounts?fields=id,username
 """
-import json, os, sys
+import json, os, sys, time
+from base64 import b64decode, b64encode
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ig_sync import put_secret, mask, log  # noqa: E402
 from story_lib import TG  # noqa: E402
 
+FB = "https://graph.facebook.com/v21.0"
+DEFAULT_APP_ID = "29249064091386813"
+REPO = os.environ.get("GITHUB_REPOSITORY", "vagapoff/tgpost-stories-worker")
+QUEUE_BRANCH = "ig-requests"
+QUEUE_PATH = "requests.json"
+
 ev = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
 p = ev.get("client_payload") or {}
 code = (p.get("code") or "").strip().removesuffix("#_")
-for k in ("code", "bc", "chat_id"):
+for k in ("code", "bc", "chat_id", "tg_user_id"):
     mask(p.get(k))
 tg = TG(os.environ.get("TG_BOT_TOKEN", ""))
 chat_id = p.get("chat_id")
@@ -26,48 +40,126 @@ def tell(text):
         tg.call("sendMessage", {"chat_id": chat_id, "text": text})
 
 
-def fail(msg):
+def fail(msg, user_msg=None):
     log("FAIL " + msg)
-    tell("Не получилось подключить Instagram: " + msg)
+    tell("Не получилось подключить Instagram: " + (user_msg or msg))
     sys.exit(1)
 
 
-app_id = os.environ.get("IG_APP_ID", "")
-secret = os.environ.get("IG_APP_SECRET", "")
-redirect = os.environ.get("IG_REDIRECT_URI", "")
-if not (app_id and secret and redirect):
-    fail("приложение Meta ещё не настроено.")
-if not code:
-    fail("код пустой.")
+def gh_headers():
+    pat = os.environ.get("GH_SECRETS_PAT")
+    return {"Authorization": f"Bearer {pat}", "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28"}
 
-r = requests.post("https://api.instagram.com/oauth/access_token", timeout=40, data={
-    "client_id": app_id, "client_secret": secret, "grant_type": "authorization_code",
-    "redirect_uri": redirect, "code": code})
-j = r.json() if r.content else {}
-short = j.get("access_token") or ((j.get("data") or [{}])[0].get("access_token"))
-if not short:
-    fail("Instagram не принял код (возможно, он устарел). Нажми «Подключить Instagram» ещё раз.")
-mask(short)
 
-r = requests.get("https://graph.instagram.com/access_token", timeout=40, params={
-    "grant_type": "ig_exchange_token", "client_secret": secret, "access_token": short})
-j = r.json() if r.content else {}
-long_tok = j.get("access_token")
-if not long_tok:
-    fail("не удалось получить долгий токен.")
-mask(long_tok)
+def queue_set_status(tg_user_id, status):
+    """Обновить статус заявки в ветке ig-requests (файл requests.json)."""
+    if not os.environ.get("GH_SECRETS_PAT") or not tg_user_id:
+        return False
+    h = gh_headers()
+    url = f"https://api.github.com/repos/{REPO}/contents/{QUEUE_PATH}"
+    for _ in range(3):
+        r = requests.get(url, headers=h, params={"ref": QUEUE_BRANCH}, timeout=30)
+        if r.status_code == 404:
+            return False
+        j = r.json()
+        try:
+            q = json.loads(b64decode(j.get("content") or "").decode("utf-8"))
+        except Exception:
+            return False
+        hit = False
+        for x in q.get("requests") or []:
+            if str(x.get("tg_user_id")) == str(tg_user_id):
+                x["status"] = status
+                x["updated_at"] = int(time.time())
+                hit = True
+        if not hit:
+            return False
+        q["updated_at"] = int(time.time())
+        w = requests.put(url, headers=h, timeout=30, json={
+            "message": f"ig-requests: статус → {status}",
+            "content": b64encode((json.dumps(q, ensure_ascii=False, indent=1) + "\n").encode()).decode(),
+            "branch": QUEUE_BRANCH, "sha": j["sha"]})
+        if w.status_code in (200, 201):
+            return True
+        if w.status_code not in (409, 422):
+            return False
+    return False
 
-me = requests.get("https://graph.instagram.com/me", timeout=40,
-                  params={"fields": "user_id,username,account_type", "access_token": long_tok}).json()
-me = (me.get("data") or [me])[0] if isinstance(me.get("data"), list) else me
-username = me.get("username")
-log(f"подключён аккаунт типа {me.get('account_type')}")
 
-accounts = json.loads(os.environ.get("IG_ACCOUNTS") or "[]")
-entry = {"name": username or str(chat_id), "ig_token": long_tok, "bc": p.get("bc"),
-         "chat_id": chat_id, "period": int(p.get("period") or 172800), "tg_user_id": p.get("tg_user_id")}
-accounts = [a for a in accounts if str(a.get("chat_id")) != str(chat_id)] + [entry]
-if not put_secret("IG_ACCOUNTS", json.dumps(accounts, ensure_ascii=False)):
-    fail("не удалось сохранить токен.")
-tell("Instagram подключён ✅ Новые сторис из Instagram будут дублироваться в твои истории Telegram.")
-log("ok")
+def main():
+    secret = os.environ.get("IG_APP_SECRET", "")
+    app_id = os.environ.get("IG_APP_ID") or DEFAULT_APP_ID
+    if not secret:
+        fail("нет секрета IG_APP_SECRET.", "подключение Instagram ещё настраивается. Заявка сохранена, я напишу, когда можно будет войти.")
+    if not code:
+        fail("код пустой.")
+    if not os.environ.get("GH_SECRETS_PAT"):
+        fail("нет секрета GH_SECRETS_PAT.", "подключение Instagram ещё настраивается. Заявка сохранена.")
+
+    r = requests.get(f"{FB}/oauth/access_token", timeout=40, params={
+        "client_id": app_id, "client_secret": secret, "code": code})
+    try:
+        j = r.json()
+    except Exception:
+        j = {}
+    token = j.get("access_token")
+    if not token:
+        err = str((j.get("error") or {}).get("message", r.status_code))[:160]
+        log("обмен кода не удался: " + err.replace(secret, "***"))
+        fail("обмен кода не удался.", "код не подошёл (возможно, он устарел). Нажми «Войти и дать доступ» ещё раз и пришли новый код.")
+    mask(token)
+
+    a = requests.get(f"{FB}/me/assigned_instagram_accounts", timeout=40,
+                     params={"fields": "id,username", "access_token": token})
+    try:
+        data = (a.json() or {}).get("data") or []
+    except Exception:
+        data = []
+    if not data:
+        fail("нет доступных аккаунтов Instagram.",
+             "Meta не отдала ни одного аккаунта Instagram. При входе выбери свой профессиональный аккаунт Instagram и разреши доступ.")
+
+    want = (p.get("ig_username") or "").lstrip("@").lower()
+    if want:
+        chosen = next((d for d in data if (d.get("username") or "").lower() == want), None)
+        if not chosen:
+            log(f"ник из заявки не совпал ни с одним из {len(data)} доступных аккаунтов")
+            fail("ник не совпал.", f"Доступ выдан не для @{want}. Войди ещё раз и выбери аккаунт @{want}.")
+    elif len(data) == 1:
+        chosen = data[0]
+    else:
+        fail("несколько аккаунтов и нет ника из заявки.",
+             "Напиши /iglogin и укажи ник Instagram, потом войди ещё раз.")
+
+    ig_user_id = str(chosen.get("id"))
+    username = chosen.get("username") or want
+    mask(ig_user_id)
+
+    s = requests.get(f"{FB}/{ig_user_id}/stories", timeout=40,
+                     params={"fields": "id", "access_token": token})
+    if s.status_code != 200:
+        try:
+            err = str((s.json().get("error") or {}).get("message", s.status_code))[:160]
+        except Exception:
+            err = str(s.status_code)
+        log("сторис недоступны: " + err)
+        fail("сторис недоступны.", "доступ выдан, но читать сторис не получилось. Напиши /iglogin ещё раз позже.")
+
+    accounts = json.loads(os.environ.get("IG_ACCOUNTS") or "[]")
+    tg_uid = p.get("tg_user_id") or chat_id
+    entry = {"name": username, "ig_token": token, "ig_user_id": ig_user_id, "bc": p.get("bc"),
+             "chat_id": chat_id, "period": int(p.get("period") or 172800), "tg_user_id": tg_uid}
+    accounts = [x for x in accounts
+                if str(x.get("tg_user_id") or x.get("chat_id")) != str(tg_uid)
+                and str(x.get("ig_user_id") or "") != ig_user_id] + [entry]
+    if not put_secret("IG_ACCOUNTS", json.dumps(accounts, ensure_ascii=False)):
+        fail("не удалось сохранить токен.", "не удалось сохранить доступ. Попробуй позже.")
+    ok_q = queue_set_status(tg_uid, "done")
+    log("заявка в очереди: " + ("done" if ok_q else "не обновлена"))
+    tell("Instagram подключён ✅ Новые сторис из Instagram будут дублироваться в твои истории Telegram.")
+    log("ok")
+
+
+if __name__ == "__main__":
+    main()
