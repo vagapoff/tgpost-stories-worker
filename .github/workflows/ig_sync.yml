@@ -54,6 +54,13 @@ jobs:
           IG_SYNC_LIVE: ${{ vars.IG_SYNC_LIVE || secrets.IG_SYNC_LIVE }}
           IG_QUEUE_KEY: ${{ secrets.IG_QUEUE_KEY }}
         run: python3 ig_sync.py
+      - name: invited requests (подстраховка)
+        if: always()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          IG_QUEUE_KEY: ${{ secrets.IG_QUEUE_KEY }}
+          GH_SECRETS_PAT: ${{ secrets.GH_SECRETS_PAT }}
+        run: python3 ig_invited.py || true
       - name: save state (branch ig-state)
         run: |
           if cmp -s state/seen.json /tmp/seen.before.json; then echo "state unchanged"; exit 0; fi

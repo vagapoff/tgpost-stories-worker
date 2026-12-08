@@ -183,10 +183,10 @@ def main():
     same = [x for x in accounts
             if str(x.get("tg_user_id") or x.get("chat_id")) == str(tg_uid)
             or str(x.get("ig_user_id") or "") == ig_user_id]
-    # Боевой режим человеку НЕ включается автоматически; при повторном входе сохраняется прежний флаг.
+    # После успешного входа в Instagram боевой режим человеку включается автоматически.
     entry = {"name": username, "ig_token": token, "ig_user_id": ig_user_id, "bc": p.get("bc"),
              "chat_id": chat_id, "period": int(p.get("period") or 172800), "tg_user_id": tg_uid,
-             "live": any(is_live(x) for x in same)}
+             "live": True}
     accounts = [x for x in accounts if x not in same] + [entry]
     if not put_secret("IG_ACCOUNTS", dump_accounts(accounts)):
         fail("не удалось сохранить токен.", "не удалось сохранить доступ. Попробуй позже.")
