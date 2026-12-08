@@ -1,0 +1,25 @@
+name: ig-invited
+on:
+  push:
+    branches: [ig-requests]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: ig-invited
+  cancel-in-progress: false
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - run: python3 -m pip install -q requests cryptography
+      - name: notify invited
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          IG_QUEUE_KEY: ${{ secrets.IG_QUEUE_KEY }}
+          GH_SECRETS_PAT: ${{ secrets.GH_SECRETS_PAT }}
+        run: python3 ig_invited.py
