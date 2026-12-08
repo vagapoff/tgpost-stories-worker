@@ -131,7 +131,7 @@ def keyframes_ok(path):
     return len(ts), (max(gaps) if gaps else 0)
 
 
-def post_story(tg, bc, period, path, meta):
+def post_story(tg, bc, period, path, meta, areas=None):
     if meta["kind"] == "photo":
         content = {"type": "photo", "photo": "attach://story"}
         mime, name = "image/jpeg", "story.jpg"
@@ -140,7 +140,8 @@ def post_story(tg, bc, period, path, meta):
         if not meta.get("has_audio"):
             content["is_animation"] = True
         mime, name = "video/mp4", "story.mp4"
+    data = {"business_connection_id": bc, "active_period": period, "content": json.dumps(content)}
+    if areas:  # кликабельные зоны (StoryArea): ссылка поверх картинки
+        data["areas"] = json.dumps(areas)
     with open(path, "rb") as f:
-        return tg.call("postStory", {"business_connection_id": bc, "active_period": period,
-                                     "content": json.dumps(content)},
-                       files={"story": (name, f, mime)}, timeout=180)
+        return tg.call("postStory", data, files={"story": (name, f, mime)}, timeout=180)

@@ -122,3 +122,14 @@ def put_secret(name, value):
     r = requests.put(f"https://api.github.com/repos/{REPO}/actions/secrets/{name}", headers=h, timeout=30,
                      json={"encrypted_value": b64encode(sealed).decode(), "key_id": k["key_id"]})
     return r.status_code in (201, 204)
+
+
+def link_answers(acc, prefs):
+    """Ответы человека на вопрос про ссылку в сторис: {ask_id: {"a": "y"|"n", "url"?, "uid", "at"}} (пишет бот, ветка ig-requests)."""
+    p = prefs.get(str(acc.get("tg_user_id") or acc.get("chat_id")), {})
+    a = p.get("link_answers")
+    return a if isinstance(a, dict) else {}
+
+
+def can_encrypt():
+    return _key() is not None

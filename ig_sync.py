@@ -20,13 +20,16 @@ import datetime, json, os, re, subprocess, sys, time
 import requests
 
 from ig_common import (log, mask, clean, load_accounts, dump_accounts, is_live, state_key, put_secret,
-                       load_prefs, user_prefs, OWNER_ACCOUNT)
+                       load_prefs, user_prefs, link_answers, can_encrypt, encrypt_obj, decrypt_obj, OWNER_ACCOUNT)
+import link_lib
 from story_lib import TG, Fail, ok_file, probe, kind_of, prepare_video, prepare_photo, post_story, MAX_SEC
 
 IG = "https://graph.instagram.com"
 FB = "https://graph.facebook.com/v21.0"
 STATE = "state/seen.json"
 LIVE = os.environ.get("IG_SYNC_LIVE") == "1"
+LINKS = os.environ.get("IG_SYNC_LINKS", "1") != "0"  # вопрос про ссылку из сторис; 0 — выключить
+LINK_ASK_TTL = 30 * 60  # без ответа за 30 минут выкладываем без ссылки
 KEEP_SEC = 3 * 24 * 3600
 REFRESH_EVERY = 7 * 24 * 3600
 MAX_STORY_SEC = 59  # видео в истории Telegram — до 60 с; рилс длиннее обрезается до первых секунд
@@ -62,7 +65,7 @@ def ig_get(path, token, base=IG, **params):
 def list_stories(token, ig_user_id=None):
     items, after = [], None
     for _ in range(5):
-        params = {"fields": "id,media_type,media_url,thumbnail_url,permalink,shortcode,timestamp"}
+        params = {"fields": "id,media_type,media_url,thumbnail_url,permalink,shortcode,timestamp,caption"}
         if after:
             params["after"] = after
         if ig_user_id:  # SUAT: Graph API Facebook, сторис по id Instagram-аккаунта
@@ -183,8 +186,9 @@ def fetch_source(item, src, label):
     return via, err
 
 
-def publish(acc, label, item, src, what):
-    """Перекодировать и выложить в истории Telegram. -> True, если опубликовано."""
+def publish(acc, label, item, src, what, link=None):
+    """Перекодировать и выложить в истории Telegram. link={"url", "area"} — кликабельная ссылка поверх картинки.
+    -> True, если опубликовано (если Telegram не принял ссылку — выкладываем без неё)."""
     kind = "photo" if item.get("media_type") == "IMAGE" else kind_of(src)
     extra = ""
     if kind == "photo":
@@ -199,17 +203,94 @@ def publish(acc, label, item, src, what):
         desc = f"видео {meta['duration']:.0f} с, H.265 720×1280"
         if what == "рилс" and src_dur > MAX_STORY_SEC + 0.5:
             extra = f" Рилс длиннее минуты — выложил первые {int(MAX_STORY_SEC)} с."
-    j = post_story(tg, acc["bc"], int(acc.get("period") or 172800), dst, meta)
+    period = int(acc.get("period") or 172800)
+    with_link = False
+    j = {"ok": False}
+    if link and link.get("url"):
+        mask(link["url"])
+        areas = [{"position": link.get("area") or link_lib.default_area(), "type": {"type": "link", "url": link["url"]}}]
+        j = post_story(tg, acc["bc"], period, dst, meta, areas=areas)
+        with_link = bool(j.get("ok"))
+        if not with_link:
+            log(f"[{label}] postStory со ссылкой не принят: " + clean(j.get("description"), 120) + " — выкладываю без ссылки")
+    if not j.get("ok"):
+        j = post_story(tg, acc["bc"], period, dst, meta)
     if not j.get("ok"):
         log(f"[{label}] postStory failed: " + clean(j.get("description"), 120))
         return False
-    log(f"[{label}] опубликовано ({what}): {desc}" + (" (обрезано до первых секунд)" if extra else ""))
+    log(f"[{label}] опубликовано ({what}): {desc}" + (" (обрезано до первых секунд)" if extra else "")
+        + (", со ссылкой" if with_link else ""))
     who = f" из @{acc.get('name')}" if acc.get("name") else " из Instagram"
+    if link and link.get("url") and not with_link:
+        extra += " Ссылку Telegram не принял — история выложена без неё."
+    elif with_link:
+        extra += " Со ссылкой."
     notify(acc.get("chat_id"), f"{what.capitalize()}{who} продублирован{'а' if what == 'сторис' else ''} в твои истории Telegram ✅ ({desc}).{extra}")
+    publish.with_link = with_link
     return True
 
 
-def process_stories(acc, a_st, now, label, token, ig_user_id, stories_on):
+def ask_about_link(acc, label, s, src, ask_id, now):
+    """Нашли ссылку в сторис: шлём владельцу кадр с рамкой и вопрос с кнопками. -> запись для состояния или None."""
+    kind = "photo" if s.get("media_type") == "IMAGE" else kind_of(src)
+    try:
+        dur = float((probe(src).get("format") or {}).get("duration") or 0) if kind != "photo" else 0
+    except Exception:
+        dur = 0
+    link = link_lib.detect_link(src, kind, s, dur)
+    if not link:
+        return None
+    mask(link["url"])
+    log(f"[{label}] в сторис найдена ссылка ({link['from']}), спрашиваю владельца")
+    prev = link_lib.mark_preview(link["preview"], link.get("box"), "out/lk_preview.jpg") if link.get("preview") else None
+    data = {"chat_id": acc["chat_id"], "caption": link_lib.question_text(link, LINK_ASK_TTL // 60),
+            "reply_markup": json.dumps(link_lib.question_keyboard(ask_id))}
+    if prev:
+        with open(prev, "rb") as f:
+            j = tg.call("sendPhoto", data, files={"photo": ("story.jpg", f, "image/jpeg")}, timeout=60)
+    else:
+        data["text"] = data.pop("caption")
+        j = tg.call("sendMessage", data)
+    if not j.get("ok"):
+        log(f"[{label}] вопрос про ссылку не отправился: " + clean(j.get("description"), 100))
+        return None
+    return {"asked_at": now, "mid": (j.get("result") or {}).get("message_id"), "photo": bool(prev),
+            "c": encrypt_obj({"url": link["url"], "area": link["area"]})}
+
+
+def decide_link(acc, ask, ans, now):
+    """-> ("wait", None) | ("url", {url, area}) | ("none", причина)."""
+    try:
+        cand = decrypt_obj(ask["c"])
+    except Exception:
+        cand = {}
+    if ans and str(ans.get("uid")) in {str(acc.get("tg_user_id")), str(acc.get("chat_id"))}:
+        if ans.get("a") == "n":
+            return "none", "answer"
+        if ans.get("a") == "y":
+            custom = link_lib.normalize_url(ans.get("url")) if ans.get("url") else None
+            if custom:
+                return "url", {"url": custom, "area": cand.get("area") or link_lib.default_area()}
+            if cand.get("url"):
+                return "url", cand
+            return "none", "answer"
+    if now - int(ask.get("asked_at") or 0) >= LINK_ASK_TTL:
+        return "none", "timeout"
+    return "wait", None
+
+
+def close_question(acc, ask, text):
+    """Правим вопрос владельцу: итог без кнопок. Ошибки не важны."""
+    if not ask.get("mid") or not tg.token:
+        return
+    key = "caption" if ask.get("photo") else "text"
+    method = "editMessageCaption" if ask.get("photo") else "editMessageText"
+    tg.call(method, {"chat_id": acc["chat_id"], "message_id": ask["mid"], key: text,
+                     "reply_markup": json.dumps({"inline_keyboard": []})})
+
+
+def process_stories(acc, a_st, now, label, token, ig_user_id, stories_on, answers=None):
+    answers = answers or {}
     stories = list_stories(token, ig_user_id)
     changed = False
     if not a_st.get("initialized") or not stories_on:
@@ -230,6 +311,15 @@ def process_stories(acc, a_st, now, label, token, ig_user_id, stories_on):
         sid = s["id"]
         if sid in a_st["seen"]:
             continue
+        ask_id = link_lib.ask_id_for(sid, acc.get("ig_user_id") or acc.get("name"))
+        asks = a_st.setdefault("link_asks", {})
+        ask = asks.get(ask_id)
+        verdict, link, reason = "none", None, None
+        if ask:  # вопрос про ссылку уже задан: ждём ответ, не публикуем, не спрашиваем повторно
+            verdict, res = decide_link(acc, ask, answers.get(ask_id), now)
+            if verdict == "wait":
+                continue
+            link, reason = (res if verdict == "url" else None), (res if verdict == "none" else None)
         src = "out/ig_src.bin"
         via, err = fetch_source(s, src, label)
         if not via:
@@ -243,9 +333,29 @@ def process_stories(acc, a_st, now, label, token, ig_user_id, stories_on):
                        "ни запасным способом. Буду пробовать ещё. Если хочешь быстрее — сохрани её в Instagram "
                        "и пришли мне файлом.")
             continue
-        if publish(acc, label, s, src, "сторис"):
+        if ask is None and LINKS and acc.get("chat_id") and tg.token and can_encrypt():
+            try:
+                new_ask = ask_about_link(acc, label, s, src, ask_id, now)
+            except Exception as e:  # поиск ссылки не должен мешать публикации
+                log(f"[{label}] поиск ссылки не удался: {type(e).__name__}: {clean(e, 100)}")
+                new_ask = None
+            if new_ask:
+                asks[ask_id] = new_ask
+                changed = True
+                continue  # публикуем после ответа или через 30 минут
+        publish.with_link = False
+        if publish(acc, label, s, src, "сторис", link=link):
             a_st["seen"][sid] = now
             changed = True
+            if ask:
+                ask["done"] = now
+                if verdict == "url":
+                    close_question(acc, ask, "✅ Выложил в историю Telegram со ссылкой." if publish.with_link
+                                   else "Выложил историю без ссылки: Telegram не принял ссылку.")
+                elif reason == "timeout":
+                    close_question(acc, ask, "Ответа не было 30 минут — выложил историю без ссылки.")
+                else:
+                    close_question(acc, ask, "Выложил историю без ссылки.")
     return changed
 
 
@@ -311,7 +421,7 @@ def process(acc, st, now, label, prefs):
     stories_on, reels_on, reels_at = user_prefs(acc, prefs)
     a_st = st.setdefault(state_key(acc), {"seen": {}, "initialized": False, "refreshed_at": 0})
     log(f"[{label}] режим: БОЕВОЙ, перепост сторис: {'вкл' if stories_on else 'выкл'}, рилсов: {'вкл' if reels_on else 'выкл'}")
-    changed = process_stories(acc, a_st, now, label, token, ig_user_id, stories_on)
+    changed = process_stories(acc, a_st, now, label, token, ig_user_id, stories_on, link_answers(acc, prefs))
     if reels_on and reels_at:
         try:
             changed = process_reels(acc, a_st, now, label, token, ig_user_id, reels_at) or changed
@@ -326,6 +436,9 @@ def process(acc, st, now, label, prefs):
     fn = a_st.get("fallback_notified", {})
     for k in [k for k, t in fn.items() if now - int(t) > KEEP_SEC]:
         del fn[k]
+    la = a_st.get("link_asks", {})
+    for k in [k for k, v in la.items() if now - int(v.get("asked_at") or 0) > KEEP_SEC]:
+        del la[k]
     changed = changed or bool(old)
 
     # продление токена раз в неделю; SUAT (есть ig_user_id) бессрочный — продлевать не нужно
