@@ -46,7 +46,7 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           IG_ACCOUNTS: ${{ secrets.IG_ACCOUNTS }}
           GH_SECRETS_PAT: ${{ secrets.GH_SECRETS_PAT }}
-          IG_SYNC_LIVE: ${{ vars.IG_SYNC_LIVE }}
+          IG_SYNC_LIVE: ${{ vars.IG_SYNC_LIVE || secrets.IG_SYNC_LIVE }}
         run: python3 ig_sync.py
       - name: save state (branch ig-state)
         run: |

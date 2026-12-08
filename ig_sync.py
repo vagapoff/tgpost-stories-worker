@@ -30,6 +30,7 @@ FB = "https://graph.facebook.com/v21.0"
 REPO = os.environ.get("GITHUB_REPOSITORY", "vagapoff/tgpost-stories-worker")
 STATE = "state/seen.json"
 LIVE = os.environ.get("IG_SYNC_LIVE") == "1"
+LIVE_ACCOUNT = "vagapoff.ai"
 KEEP_SEC = 3 * 24 * 3600
 REFRESH_EVERY = 7 * 24 * 3600
 os.makedirs("out", exist_ok=True)
@@ -136,13 +137,28 @@ def process(acc, st, now):
     stories = list_stories(token, ig_user_id)
     log(f"[{name}] активных сторис: {len(stories)}")
     changed = False
+    # Боевой режим только для аккаунта Рустама (vagapoff.ai) и только если IG_SYNC_LIVE=1.
+    live_acc = LIVE and name == LIVE_ACCOUNT
+    log(f"[{name}] режим: {'БОЕВОЙ' if live_acc else 'тест'}")
 
     if not a_st.get("initialized"):
         for s in stories:
             a_st["seen"][s["id"]] = now
         a_st["initialized"] = True
+        if live_acc:
+            a_st["live_armed"] = True
         log(f"[{name}] первый запуск: запомнил {len(stories)} текущих сторис, ничего не выкладываю")
         changed = True
+    elif live_acc and not a_st.get("live_armed"):
+        # Первое включение боевого режима: всё, что уже есть в Instagram (и всё, что пробный режим
+        # только подготовил), считаем уже учтённым. Дублируются только сторис, появившиеся после включения.
+        for s in stories:
+            a_st["seen"][s["id"]] = now
+        for sid in a_st.get("dry_done", {}):
+            a_st["seen"].setdefault(sid, now)
+        a_st["live_armed"] = True
+        changed = True
+        log(f"[{name}] боевой режим включён: запомнил {len(stories)} текущих сторис, их не выкладываю; дальше только новые")
     else:
         for s in sorted(stories, key=lambda x: x.get("timestamp") or ""):
             sid = s["id"]
@@ -157,7 +173,7 @@ def process(acc, st, now):
                        "Новая сторис в Instagram есть, но Instagram не отдал файл (обычно из-за музыки с авторскими правами). "
                        "Сохрани её в Instagram и пришли мне файлом — выложу в истории Telegram.")
                 continue
-            live = LIVE and bool(acc.get("bc"))
+            live = live_acc and bool(acc.get("bc"))
             if not live and sid in a_st.get("dry_done", {}):
                 continue
             src = "out/ig_src.bin"
