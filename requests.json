@@ -1,14 +1,4 @@
 {
- "requests": [
-  {
-   "status": "new",
-   "ig_username": "test_probe_delete_me",
-   "chat_id": 1,
-   "tg_user_id": 1,
-   "tg_username": null,
-   "created_at": 1796695692,
-   "updated_at": 1796695692
-  }
- ],
+ "requests": [],
  "updated_at": 1796695692
 }
