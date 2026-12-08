@@ -1,7 +1,7 @@
 name: ig-sync
+# Запуск только вручную и внешним cron (cron-job.org -> workflow_dispatch / repository_dispatch).
+# Встроенный schedule убран: у GitHub он не срабатывал, а двойные запуски ни к чему.
 on:
-  schedule:
-    - cron: "*/15 * * * *"
   workflow_dispatch:
   repository_dispatch:
     types: [ig_sync]
@@ -40,13 +40,14 @@ jobs:
       - name: tools
         run: |
           echo "$HOME/ffmpeg" >> "$GITHUB_PATH"
-          python3 -m pip install -q -U "yt-dlp[default]" curl_cffi requests pynacl
+          python3 -m pip install -q -U "yt-dlp[default]" curl_cffi requests pynacl cryptography
       - name: sync
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           IG_ACCOUNTS: ${{ secrets.IG_ACCOUNTS }}
           GH_SECRETS_PAT: ${{ secrets.GH_SECRETS_PAT }}
           IG_SYNC_LIVE: ${{ vars.IG_SYNC_LIVE || secrets.IG_SYNC_LIVE }}
+          IG_QUEUE_KEY: ${{ secrets.IG_QUEUE_KEY }}
         run: python3 ig_sync.py
       - name: save state (branch ig-state)
         run: |

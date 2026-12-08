@@ -37,6 +37,9 @@ for k in ("chat_id", "bc", "file_id", "url"):
 chat_id = p.get("chat_id")
 bc = p.get("bc")
 url = (p.get("url") or "").strip()
+_m = re.search(r"instagram\.com/(?:[A-Za-z0-9_.]+/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url)
+if _m:
+    mask(_m.group(1))
 file_id = p.get("file_id")
 period = int(p.get("period") or 172800)
 if period not in PERIODS:

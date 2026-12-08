@@ -1,56 +1,36 @@
 #!/usr/bin/env python3
-"""Автодубль активных сторис Instagram -> истории Telegram.
+"""Автодубль активных сторис Instagram -> истории Telegram, для многих людей.
 
-Запуск по расписанию (GitHub Actions, каждые 15 минут).
-Аккаунты берутся из секрета IG_ACCOUNTS (JSON):
-  [{"name": "rustam", "ig_token": "...", "bc": "<business_connection_id>",
-    "chat_id": 140029, "period": 172800, "ig_user_id": "1784..."}]
-Если задан ig_user_id — токен системного пользователя Meta (SUAT, начинается на EAG, бессрочный):
-запросы идут на graph.facebook.com/{ver}/{ig_user_id}/stories, продлевать токен не нужно.
-Без ig_user_id — прежний режим (токен Instagram Login, graph.instagram.com/me/stories, продление раз в неделю).
-Пока IG_ACCOUNTS нет — скрипт ничего не делает и завершается успешно.
+Запуск: workflow ig-sync по repository_dispatch (его будит внешний cron каждые 15 минут) или вручную.
+Аккаунты — секрет IG_ACCOUNTS: JSON-список либо шифрованный конверт AES-256-GCM (ключ IG_QUEUE_KEY).
+Запись аккаунта: {"name", "ig_token", "ig_user_id", "bc", "chat_id", "period", "live"}.
+Токен — системного пользователя Meta (SUAT, EAG…, бессрочный): graph.facebook.com/{ver}/{ig_user_id}/stories.
+Без ig_user_id — прежний режим Instagram Login (graph.instagram.com/me/stories, продление токена раз в неделю).
 
-Дедуп: файл state/seen.json в ветке ig-state (его сохраняет workflow).
-Первый запуск для аккаунта только запоминает текущие сторис, ничего не выкладывает
-(чтобы не продублировать старые).
-Публикация только если IG_SYNC_LIVE=1; иначе тестовый режим: готовит файл, не публикует.
-Токен Instagram продлевается (refresh_access_token), новый кладётся в секрет IG_ACCOUNTS.
-Значения токенов и id маскируются в логах: репозиторий публичный.
+Боевой режим (публикация) — только если есть флаг IG_SYNC_LIVE=1 И у записи live=true
+(нет поля live — включён только у аккаунта Рустама). У остальных только проверка доступа к Instagram.
+Первый боевой запуск аккаунта только запоминает текущие сторис (чтобы не выложить старое).
+Дедуп: state/seen.json в ветке ig-state (ключи — хеш, ник только у Рустама). Обход всех аккаунтов за один запуск,
+ошибка одного не мешает остальным, общий лимит времени.
+Если API не отдал media_url (музыка), файл берётся запасным способом (yt-dlp по shortcode).
+Репозиторий публичный: токены, id, chat_id и ссылки в лог не печатаются, значения маскируются.
 """
 import json, os, re, subprocess, sys, time
-from base64 import b64encode
 
 import requests
-from nacl import encoding, public
 
+from ig_common import (log, mask, clean, load_accounts, dump_accounts, is_live, state_key, put_secret,
+                       OWNER_ACCOUNT)
 from story_lib import TG, Fail, ok_file, kind_of, prepare_video, prepare_photo, post_story
 
 IG = "https://graph.instagram.com"
 FB = "https://graph.facebook.com/v21.0"
-REPO = os.environ.get("GITHUB_REPOSITORY", "vagapoff/tgpost-stories-worker")
 STATE = "state/seen.json"
 LIVE = os.environ.get("IG_SYNC_LIVE") == "1"
-LIVE_ACCOUNT = "vagapoff.ai"
 KEEP_SEC = 3 * 24 * 3600
 REFRESH_EVERY = 7 * 24 * 3600
+BUDGET_SEC = 9 * 60  # workflow timeout 12 минут: к 9-й останавливаемся и сохраняем состояние
 os.makedirs("out", exist_ok=True)
-
-
-def log(m):
-    print(m, flush=True)
-
-
-def mask(v):
-    if v not in (None, ""):
-        print(f"::add-mask::{v}", flush=True)
-
-
-accounts = json.loads(os.environ.get("IG_ACCOUNTS") or "[]")
-for a in accounts:
-    mask(a.get("ig_token"))
-    mask(a.get("bc"))
-    mask(a.get("ig_user_id"))
-    mask(a.get("chat_id"))
 
 tg = TG(os.environ.get("TG_BOT_TOKEN", ""))
 
@@ -74,7 +54,7 @@ def ig_get(path, token, base=IG, **params):
     except Exception:
         j = {"error": {"message": f"HTTP {r.status_code}"}}
     if r.status_code != 200 or "error" in j:
-        raise Fail("Instagram: " + str((j.get("error") or {}).get("message", r.status_code))[:200])
+        raise Fail("Instagram: " + clean((j.get("error") or {}).get("message", r.status_code), 200))
     return j
 
 
@@ -100,20 +80,6 @@ def refresh_token(token):
     return j.get("access_token"), int(j.get("expires_in") or 0)
 
 
-def put_secret(name, value):
-    """Обновить секрет Actions через GitHub API (нужен GH_SECRETS_PAT: Secrets RW)."""
-    pat = os.environ.get("GH_SECRETS_PAT")
-    if not pat:
-        return False
-    h = {"Authorization": f"Bearer {pat}", "Accept": "application/vnd.github+json",
-         "X-GitHub-Api-Version": "2022-11-28"}
-    k = requests.get(f"https://api.github.com/repos/{REPO}/actions/secrets/public-key", headers=h, timeout=30).json()
-    sealed = public.SealedBox(public.PublicKey(k["key"].encode(), encoding.Base64Encoder())).encrypt(value.encode())
-    r = requests.put(f"https://api.github.com/repos/{REPO}/actions/secrets/{name}", headers=h, timeout=30,
-                     json={"encrypted_value": b64encode(sealed).decode(), "key_id": k["key_id"]})
-    return r.status_code in (201, 204)
-
-
 def notify(chat_id, text):
     if chat_id and tg.token:
         tg.call("sendMessage", {"chat_id": chat_id, "text": text})
@@ -124,7 +90,6 @@ def download(url, dst):
     with open(dst, "wb") as f:
         f.write(r.content)
     return ok_file(dst, 1000)
-
 
 
 def shortcode_of(story):
@@ -141,7 +106,9 @@ def fallback_download(story, dst):
     sc = shortcode_of(story)
     if not sc or not re.fullmatch(r"[A-Za-z0-9_-]+", sc):
         return None, "нет shortcode"
+    mask(sc)
     url = f"https://www.instagram.com/p/{sc}/"
+    mask(url)
     errors = []
     # Только одиночные форматы «видео+звук в одном файле» (b): при склейке yt-dlp дописывает .mp4 к имени.
     for name, extra, fmt in (("yt-dlp", [], "b"),
@@ -154,55 +121,45 @@ def fallback_download(story, dst):
             r = subprocess.run(["yt-dlp", "-q", "--no-warnings", "--no-playlist", *extra,
                                 "-f", fmt, "-o", dst, url],
                                capture_output=True, text=True, timeout=150)
-            err = (r.stderr or "").strip().splitlines()[-1][:120] if (r.stderr or "").strip() else "no file"
+            err = clean((r.stderr or "").strip().splitlines()[-1], 100) if (r.stderr or "").strip() else "no file"
         except Exception as e:
-            err = str(e)[:120]
+            err = clean(e, 100)
         if ok_file(dst, 1000):
             return name, None
         errors.append(f"{name}: {err}")
     return None, "; ".join(errors)
 
 
-def process(acc, st, now):
-    name = acc.get("name") or "acc"
+def process(acc, st, now, label):
     token = acc.get("ig_token")
     if not token:
-        log(f"[{name}] нет токена Instagram")
+        log(f"[{label}] нет токена Instagram")
         return False
-    a_st = st.setdefault(name, {"seen": {}, "initialized": False, "refreshed_at": 0})
     ig_user_id = str(acc.get("ig_user_id") or "") or None
+    live_acc = LIVE and is_live(acc) and bool(acc.get("bc"))
+
+    if not live_acc:
+        # Боевой режим не включён: только проверяем, что доступ к Instagram жив. Состояние не трогаем.
+        n = len(list_stories(token, ig_user_id))
+        log(f"[{label}] режим: тест (публикация выключена), доступ к Instagram есть, активных сторис: {n}")
+        return False
+
+    a_st = st.setdefault(state_key(acc), {"seen": {}, "initialized": False, "refreshed_at": 0})
     stories = list_stories(token, ig_user_id)
-    log(f"[{name}] активных сторис: {len(stories)}")
+    log(f"[{label}] режим: БОЕВОЙ, активных сторис: {len(stories)}")
     changed = False
-    # Боевой режим только для аккаунта Рустама (vagapoff.ai) и только если IG_SYNC_LIVE=1.
-    live_acc = LIVE and name == LIVE_ACCOUNT
-    log(f"[{name}] режим: {'БОЕВОЙ' if live_acc else 'тест'}")
 
     if not a_st.get("initialized"):
         for s in stories:
             a_st["seen"][s["id"]] = now
         a_st["initialized"] = True
-        if live_acc:
-            a_st["live_armed"] = True
-        log(f"[{name}] первый запуск: запомнил {len(stories)} текущих сторис, ничего не выкладываю")
-        changed = True
-    elif live_acc and not a_st.get("live_armed"):
-        # Первое включение боевого режима: всё, что уже есть в Instagram (и всё, что пробный режим
-        # только подготовил), считаем уже учтённым. Дублируются только сторис, появившиеся после включения.
-        for s in stories:
-            a_st["seen"][s["id"]] = now
-        for sid in a_st.get("dry_done", {}):
-            a_st["seen"].setdefault(sid, now)
         a_st["live_armed"] = True
+        log(f"[{label}] первый запуск: запомнил {len(stories)} текущих сторис, ничего не выкладываю")
         changed = True
-        log(f"[{name}] боевой режим включён: запомнил {len(stories)} текущих сторис, их не выкладываю; дальше только новые")
     else:
         for s in sorted(stories, key=lambda x: x.get("timestamp") or ""):
             sid = s["id"]
             if sid in a_st["seen"]:
-                continue
-            live = live_acc and bool(acc.get("bc"))
-            if not live and sid in a_st.get("dry_done", {}):
                 continue
             src = "out/ig_src.bin"
             mu = s.get("media_url")
@@ -210,11 +167,11 @@ def process(acc, st, now):
             via = "API" if got else None
             if not got:
                 why = "нет media_url (музыка с авторскими правами?)" if not mu else "media_url не скачался"
-                log(f"[{name}] {why} — пробую запасной способ (публичная копия по shortcode)")
+                log(f"[{label}] {why} — пробую запасной способ (публичная копия по shortcode)")
                 via, err = fallback_download(s, src)
                 if not via:
-                    # Не помечаем seen: повторим в следующий запуск. Рустаму пишем один раз на сторис.
-                    log(f"[{name}] запасной способ не сработал: {err}")
+                    # Не помечаем seen: повторим в следующий запуск. Человеку пишем один раз на сторис.
+                    log(f"[{label}] запасной способ не сработал: {err}")
                     fn = a_st.setdefault("fallback_notified", {})
                     if sid not in fn:
                         fn[sid] = now
@@ -224,7 +181,7 @@ def process(acc, st, now):
                                "ни запасным способом. Буду пробовать ещё. Если хочешь быстрее — сохрани её в Instagram "
                                "и пришли мне файлом.")
                     continue
-                log(f"[{name}] запасной способ сработал ({via})")
+                log(f"[{label}] запасной способ сработал ({via})")
             kind = "photo" if s.get("media_type") == "IMAGE" else kind_of(src)
             if kind == "photo":
                 dst, meta = "out/ig_story.jpg", prepare_photo(src, "out/ig_story.jpg")
@@ -232,36 +189,26 @@ def process(acc, st, now):
             else:
                 dst, meta = "out/ig_story.mp4", prepare_video(src, "out/ig_story.mp4")
                 desc = f"видео {meta['duration']:.0f} с, H.265 720×1280"
-            if live:
-                j = post_story(tg, acc["bc"], int(acc.get("period") or 172800), dst, meta)
-                if not j.get("ok"):
-                    log(f"[{name}] postStory failed: " + str(j.get("description"))[:160])
-                    continue  # не помечаем — повторим в следующий запуск
-                log(f"[{name}] опубликовано: {desc}")
-                notify(acc.get("chat_id"), f"Сторис из Instagram продублирована в твои истории Telegram ✅ ({desc}).")
-                a_st["seen"][sid] = now
-                changed = True
-            else:
-                # Тест: не помечаем — при включении боевого режима сторис ещё в пределах 24 ч продублируется.
-                a_st.setdefault("dry_done", {})[sid] = now
-                changed = True
-                log(f"[{name}] ТЕСТ: {desc} готово, в истории НЕ выложено")
-                continue
+            j = post_story(tg, acc["bc"], int(acc.get("period") or 172800), dst, meta)
+            if not j.get("ok"):
+                log(f"[{label}] postStory failed: " + clean(j.get("description"), 120))
+                continue  # не помечаем — повторим в следующий запуск
+            log(f"[{label}] опубликовано: {desc}")
+            notify(acc.get("chat_id"), f"Сторис из Instagram продублирована в твои истории Telegram ✅ ({desc}).")
+            a_st["seen"][sid] = now
+            changed = True
 
     # чистка старых id
     old = [k for k, t in a_st["seen"].items() if now - int(t) > KEEP_SEC]
     for k in old:
         del a_st["seen"][k]
-    dd = a_st.get("dry_done", {})
-    for k in [k for k, t in dd.items() if now - int(t) > KEEP_SEC]:
-        del dd[k]
+    a_st.pop("dry_done", None)
     fn = a_st.get("fallback_notified", {})
     for k in [k for k, t in fn.items() if now - int(t) > KEEP_SEC]:
         del fn[k]
     changed = changed or bool(old)
 
-    # продление токена раз в неделю (токен живёт 60 дней, продлевать можно после 24 ч)
-    # SUAT (есть ig_user_id) бессрочный — продлевать не нужно
+    # продление токена раз в неделю; SUAT (есть ig_user_id) бессрочный — продлевать не нужно
     if not ig_user_id and now - int(a_st.get("refreshed_at") or 0) > REFRESH_EVERY:
         try:
             new, exp = refresh_token(token)
@@ -272,31 +219,67 @@ def process(acc, st, now):
                 a_st["token_expires_at"] = now + exp
                 changed = True
                 acc["_token_changed"] = True
-                log(f"[{name}] токен продлён на {exp // 86400} дн.")
+                log(f"[{label}] токен продлён на {exp // 86400} дн.")
         except Fail as e:
-            log(f"[{name}] продлить токен не вышло: {e}")
+            log(f"[{label}] продлить токен не вышло: {e}")
     return changed
 
 
 def main():
+    t0 = time.time()
+    try:
+        accounts, plain = load_accounts(os.environ.get("IG_ACCOUNTS"))
+    except Exception as e:
+        log("IG_ACCOUNTS не читается: " + type(e).__name__)
+        sys.exit(1)
     if not accounts:
         log("IG_ACCOUNTS не задан — автодубль не настроен, выходим")
         return
+    for a in accounts:
+        for k in ("ig_token", "bc", "ig_user_id", "chat_id", "tg_user_id", "shortcode"):
+            mask(a.get(k))
+        if a.get("name") != OWNER_ACCOUNT:
+            mask(a.get("name"))
+    log(f"аккаунтов: {len(accounts)}, боевой флаг {'включён' if LIVE else 'выключен'}")
+
     st = load_state()
     now = int(time.time())
     changed = False
     token_changed = False
-    for acc in accounts:
+    done = 0
+    for i, acc in enumerate(accounts, 1):
+        label = OWNER_ACCOUNT if acc.get("name") == OWNER_ACCOUNT else f"acc{i}"
+        if time.time() - t0 > BUDGET_SEC:
+            log(f"лимит времени: обработано {done} из {len(accounts)}, остальные в следующий запуск")
+            break
         try:
-            changed = process(acc, st, now) or changed
+            changed = process(acc, st, now, label) or changed
         except Fail as e:
-            log(f"[{acc.get('name')}] ошибка: {e}")
+            log(f"[{label}] ошибка: {clean(e)}")
+        except Exception as e:  # один сбойный аккаунт не должен ронять остальных
+            log(f"[{label}] сбой: {type(e).__name__}: {clean(e, 120)}")
+        done += 1
         token_changed = token_changed or bool(acc.pop("_token_changed", False))
+        if os.path.exists("out"):
+            for f in os.listdir("out"):
+                try:
+                    os.remove(os.path.join("out", f))
+                except OSError:
+                    pass
     if changed:
         save_state(st)
-    if token_changed:
-        ok = put_secret("IG_ACCOUNTS", json.dumps(accounts, ensure_ascii=False))
-        log("секрет IG_ACCOUNTS обновлён" if ok else "не смог обновить секрет IG_ACCOUNTS (нет GH_SECRETS_PAT?)")
+
+    # Список аккаунтов: при смене токена и один раз при переходе открытого JSON в шифрованный вид.
+    if token_changed or (plain and os.environ.get("IG_QUEUE_KEY")):
+        try:
+            raw = dump_accounts(accounts)
+            if load_accounts(raw)[0] == accounts and put_secret("IG_ACCOUNTS", raw):
+                log("секрет IG_ACCOUNTS обновлён" + (" (шифрованный формат)" if raw.startswith('{"enc"') else ""))
+            else:
+                log("не смог обновить секрет IG_ACCOUNTS (нет GH_SECRETS_PAT или ключа?)")
+        except Exception as e:
+            log("не смог обновить IG_ACCOUNTS: " + type(e).__name__)
+    log(f"готово за {time.time() - t0:.0f} с")
 
 
 if __name__ == "__main__":

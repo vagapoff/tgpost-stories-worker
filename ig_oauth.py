@@ -17,7 +17,7 @@ from base64 import b64decode, b64encode
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ig_sync import put_secret, mask, log  # noqa: E402
+from ig_common import put_secret, mask, log, load_accounts, dump_accounts, is_live  # noqa: E402
 from story_lib import TG  # noqa: E402
 
 FB = "https://graph.facebook.com/v21.0"
@@ -175,14 +175,20 @@ def main():
         log("сторис недоступны: " + err)
         fail("сторис недоступны.", "доступ выдан, но читать сторис не получилось. Напиши /iglogin ещё раз позже.")
 
-    accounts = json.loads(os.environ.get("IG_ACCOUNTS") or "[]")
+    try:
+        accounts, _ = load_accounts(os.environ.get("IG_ACCOUNTS"))
+    except Exception:
+        fail("IG_ACCOUNTS не читается.", "не удалось сохранить доступ. Попробуй позже.")
     tg_uid = p.get("tg_user_id") or chat_id
+    same = [x for x in accounts
+            if str(x.get("tg_user_id") or x.get("chat_id")) == str(tg_uid)
+            or str(x.get("ig_user_id") or "") == ig_user_id]
+    # Боевой режим человеку НЕ включается автоматически; при повторном входе сохраняется прежний флаг.
     entry = {"name": username, "ig_token": token, "ig_user_id": ig_user_id, "bc": p.get("bc"),
-             "chat_id": chat_id, "period": int(p.get("period") or 172800), "tg_user_id": tg_uid}
-    accounts = [x for x in accounts
-                if str(x.get("tg_user_id") or x.get("chat_id")) != str(tg_uid)
-                and str(x.get("ig_user_id") or "") != ig_user_id] + [entry]
-    if not put_secret("IG_ACCOUNTS", json.dumps(accounts, ensure_ascii=False)):
+             "chat_id": chat_id, "period": int(p.get("period") or 172800), "tg_user_id": tg_uid,
+             "live": any(is_live(x) for x in same)}
+    accounts = [x for x in accounts if x not in same] + [entry]
+    if not put_secret("IG_ACCOUNTS", dump_accounts(accounts)):
         fail("не удалось сохранить токен.", "не удалось сохранить доступ. Попробуй позже.")
     ok_q = queue_set_status(tg_uid, "done")
     log("заявка в очереди: " + ("done" if ok_q else "не обновлена"))
