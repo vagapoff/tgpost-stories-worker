@@ -253,26 +253,29 @@ REELS_WATCH_SEC = 14 * 24 * 3600  # следим за рилсом не в ле�
 
 
 def process_reels(acc, a_st, now, label, token, ig_user_id, reels_at):
-    """Правило: рилс появился в ленте -> выкладываем в истории; не в ленте -> не выкладываем и ждём.
-    Рилсы, опубликованные до включения перепоста, не трогаем никогда. Уже выложенные не дублируем."""
-    media = list_reels(token, ig_user_id, since=max(reels_at, now - REELS_WATCH_SEC))
-    seen = a_st.setdefault("reels_seen", {})
+    """Правило Рустама: рилс появился в ленте -> выкладываем в истории; не в ленте -> ждём.
+    Считается момент появления В ЛЕНТЕ, а не дата публикации: рилс, впервые замеченный в ленте после включения
+    перепоста и ещё не выложенный, выкладываем, даже если опубликован раньше.
+    feed_base — рилсы, которые уже были в ленте на момент включения (их не трогаем).
+    reels_seen — уже выложенные в истории."""
+    media = list_reels(token, ig_user_id, since=now - REELS_WATCH_SEC)
+    posted = a_st.setdefault("reels_seen", {})
+    in_feed = [m for m in media if classify_reel(m) == "pick"]
     changed = False
-    if a_st.get("reels_since") != reels_at:
+    if a_st.get("reels_since") != reels_at or "feed_base" not in a_st:
+        if a_st.get("reels_since") != reels_at or "feed_base" not in a_st:
+            # момент включения: всё, что уже в ленте, считаем базой
+            a_st["feed_base"] = {m["id"]: now for m in in_feed}
         a_st["reels_since"] = reels_at
         changed = True
-        log(f"[{label}] рилсы: перепост включён, старые рилсы не трогаю")
+        log(f"[{label}] рилсы: база ленты зафиксирована ({len(a_st['feed_base'])})")
+    base = a_st["feed_base"]
     for m in sorted(media, key=lambda x: x.get("timestamp") or ""):
         rid = m["id"]
-        ts = parse_ts(m.get("timestamp"))
-        if rid in seen:
-            continue  # уже выложен
-        if ts < reels_at:
-            continue  # опубликован до включения перепоста
-        if now - ts > REELS_WATCH_SEC:
-            continue  # 14 дней прошло, в ленте так и не появился
+        if rid in posted or rid in base:
+            continue
         if classify_reel(m) == "trial":
-            continue  # не в ленте: ждём, вдруг появится позже (до 14 дней)
+            continue  # не в ленте: ждём, вдруг появится позже
         src = "out/ig_src.bin"
         via, err = fetch_source(m, src, label)
         if not via:
@@ -280,14 +283,14 @@ def process_reels(acc, a_st, now, label, token, ig_user_id, reels_at):
             if rid not in fn:
                 fn[rid] = now
                 changed = True
-                notify(acc.get("chat_id"), "Новый рилс в Instagram есть, но получить его файл не удалось. Буду пробовать ещё.")
+                notify(acc.get("chat_id"), "Новый рилс в ленте Instagram есть, но получить его файл не удалось. Буду пробовать ещё.")
             continue
         if publish(acc, label, m, src, "рилс"):
-            seen[rid] = now
+            posted[rid] = now
             changed = True
-    old = [k for k, t in seen.items() if now - int(t) > 30 * 24 * 3600]
+    old = [k for k, t in posted.items() if now - int(t) > 30 * 24 * 3600]
     for k in old:
-        del seen[k]
+        del posted[k]
     return changed or bool(old)
 
 
