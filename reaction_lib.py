@@ -6,8 +6,12 @@ Instagram API стикеры не отдаёт, поэтому смотрим н
 горизонтальный отрезок насыщенного цвета, над которым есть белая подложка и цветное эмодзи.
 Результат: 'found' (уверенно), 'maybe' (похоже, но не уверенно — спросить владельца), None (нет).
 """
-import cv2
-import numpy as np
+try:
+    import cv2
+    import numpy as np
+except ImportError:  # в Actions opencv не ставится заранее
+    cv2 = None
+    np = None
 
 WORK_W = 540
 
@@ -122,6 +126,8 @@ def _score_track(img, tr):
 
 def detect_reaction(frame_path):
     """-> dict {status: 'found'|'maybe', area, score, details} или None."""
+    if cv2 is None:
+        return None
     img = cv2.imread(frame_path)
     if img is None:
         return None

@@ -45,7 +45,7 @@ jobs:
       - name: tools
         run: |
           echo "$HOME/ffmpeg" >> "$GITHUB_PATH"
-          python3 -m pip install -q -U "yt-dlp[default]" curl_cffi requests pynacl cryptography
+          python3 -m pip install -q -U "yt-dlp[default]" curl_cffi requests pynacl cryptography opencv-python-headless numpy
       - name: sync
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
