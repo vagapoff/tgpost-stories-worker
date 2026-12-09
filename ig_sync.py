@@ -186,6 +186,42 @@ def fetch_source(item, src, label):
     return via, err
 
 
+REACTION = os.environ.get("IG_SYNC_REACTION", "1") != "0"  # стикер-реакция 🔥 на каждой истории; 0 — выключить
+REACTION_SPOTS = [  # (центр x%, центр y%) по порядку предпочтения: правый низ, левый низ, правый верх, левый верх
+    (80, 82), (20, 82), (80, 18), (20, 18),
+]
+REACTION_W, REACTION_H = 18, 10  # размер зоны в % ширины и высоты кадра (9:16: визуально почти квадрат)
+
+
+def _rect(a):
+    return (a["x_percentage"] - a["width_percentage"] / 2, a["y_percentage"] - a["height_percentage"] / 2,
+            a["x_percentage"] + a["width_percentage"] / 2, a["y_percentage"] + a["height_percentage"] / 2)
+
+
+def _overlap(a, b, margin=2.0):
+    ax0, ay0, ax1, ay1 = _rect(a)
+    bx0, by0, bx1, by1 = _rect(b)
+    return not (ax1 + margin <= bx0 or bx1 + margin <= ax0 or ay1 + margin <= by0 or by1 + margin <= ay0)
+
+
+def reaction_area(link_areas=None):
+    """Зона стикера-реакции 🔥: правый нижний угол; если там зона ссылки — первый свободный угол из списка."""
+    link_pos = [x["position"] for x in (link_areas or []) if x.get("position")]
+    chosen = None
+    for cx, cy in REACTION_SPOTS:
+        cand = {"x_percentage": cx, "y_percentage": cy, "width_percentage": REACTION_W, "height_percentage": REACTION_H,
+                "rotation_angle": 0, "corner_radius_percentage": 0}
+        if not any(_overlap(cand, lp) for lp in link_pos):
+            chosen = cand
+            break
+    if chosen is None:  # все углы заняты ссылкой — ставим в правый низ всё равно (ссылок столько не бывает)
+        cx, cy = REACTION_SPOTS[0]
+        chosen = {"x_percentage": cx, "y_percentage": cy, "width_percentage": REACTION_W, "height_percentage": REACTION_H,
+                  "rotation_angle": 0, "corner_radius_percentage": 0}
+    return {"position": chosen, "type": {"type": "suggested_reaction", "reaction_type": {"type": "emoji", "emoji": "🔥"}}}
+
+
+
 def publish(acc, label, item, src, what, link=None):
     """Перекодировать и выложить в истории Telegram. link={"url", "area"} — кликабельная ссылка поверх картинки.
     -> True, если опубликовано (если Telegram не принял ссылку — выкладываем без неё)."""
@@ -204,29 +240,49 @@ def publish(acc, label, item, src, what, link=None):
         if what == "рилс" and src_dur > MAX_STORY_SEC + 0.5:
             extra = f" Рилс длиннее минуты — выложил первые {int(MAX_STORY_SEC)} с."
     period = int(acc.get("period") or 172800)
-    with_link = False
-    j = {"ok": False}
+    link_areas = []
     if link and link.get("url"):
         mask(link["url"])
-        areas = [{"position": link.get("area") or link_lib.default_area(), "type": {"type": "link", "url": link["url"]}}]
+        link_areas = [{"position": link.get("area") or link_lib.default_area(), "type": {"type": "link", "url": link["url"]}}]
+    react = [reaction_area(link_areas)] if REACTION else []
+    # Попытки по порядку: ссылка + реакция -> только ссылка -> только реакция -> без зон. Дублей не будет:
+    # следующая попытка делается, только если предыдущая не опубликовала историю.
+    attempts = []
+    if link_areas and react:
+        attempts = [link_areas + react, link_areas, react, None]
+    elif link_areas:
+        attempts = [link_areas, None]
+    elif react:
+        attempts = [react, None]
+    else:
+        attempts = [None]
+    j = {"ok": False}
+    used = None
+    for areas in attempts:
         j = post_story(tg, acc["bc"], period, dst, meta, areas=areas)
-        with_link = bool(j.get("ok"))
-        if not with_link:
-            log(f"[{label}] postStory со ссылкой не принят: " + clean(j.get("description"), 120) + " — выкладываю без ссылки")
+        if j.get("ok"):
+            used = areas or []
+            break
+        log(f"[{label}] postStory не принят (зоны: {', '.join(a['type']['type'] for a in areas) if areas else 'нет'}): "
+            + clean(j.get("description"), 120))
     if not j.get("ok"):
-        j = post_story(tg, acc["bc"], period, dst, meta)
-    if not j.get("ok"):
-        log(f"[{label}] postStory failed: " + clean(j.get("description"), 120))
         return False
+    with_link = any(a["type"]["type"] == "link" for a in used)
+    with_reaction = any(a["type"]["type"] == "suggested_reaction" for a in used)
+    if link_areas and not with_link:
+        log(f"[{label}] ссылку Telegram не принял — история выложена без неё")
     log(f"[{label}] опубликовано ({what}): {desc}" + (" (обрезано до первых секунд)" if extra else "")
-        + (", со ссылкой" if with_link else ""))
+        + (", со ссылкой" if with_link else "") + (", с реакцией 🔥" if with_reaction else ""))
     who = f" из @{acc.get('name')}" if acc.get("name") else " из Instagram"
     if link and link.get("url") and not with_link:
         extra += " Ссылку Telegram не принял — история выложена без неё."
     elif with_link:
         extra += " Со ссылкой."
+    if with_reaction:
+        extra += " С реакцией 🔥."
     notify(acc.get("chat_id"), f"{what.capitalize()}{who} продублирован{'а' if what == 'сторис' else ''} в твои истории Telegram ✅ ({desc}).{extra}")
     publish.with_link = with_link
+    publish.story_id = (j.get("result") or {}).get("id")
     return True
 
 
