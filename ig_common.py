@@ -133,3 +133,10 @@ def link_answers(acc, prefs):
 
 def can_encrypt():
     return _key() is not None
+
+
+def reaction_answers(acc, prefs):
+    """Ответы человека на вопрос про реакцию: {ask_id: {"a": "y"|"n", "uid", "at"}} (пишет бот, ветка ig-requests)."""
+    p = prefs.get(str(acc.get("tg_user_id") or acc.get("chat_id")), {})
+    a = p.get("reaction_answers")
+    return a if isinstance(a, dict) else {}

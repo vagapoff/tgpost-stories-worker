@@ -20,8 +20,9 @@ import datetime, json, os, re, subprocess, sys, time
 import requests
 
 from ig_common import (log, mask, clean, load_accounts, dump_accounts, is_live, state_key, put_secret,
-                       load_prefs, user_prefs, link_answers, can_encrypt, encrypt_obj, decrypt_obj, OWNER_ACCOUNT)
+                       load_prefs, user_prefs, link_answers, reaction_answers, can_encrypt, encrypt_obj, decrypt_obj, OWNER_ACCOUNT)
 import link_lib
+import reaction_lib
 from story_lib import TG, Fail, ok_file, probe, kind_of, prepare_video, prepare_photo, post_story, MAX_SEC
 
 IG = "https://graph.instagram.com"
@@ -186,7 +187,7 @@ def fetch_source(item, src, label):
     return via, err
 
 
-REACTION = os.environ.get("IG_SYNC_REACTION", "1") != "0"  # стикер-реакция 🔥 на каждой истории; 0 — выключить
+REACTION = os.environ.get("IG_SYNC_REACTION", "1") != "0"  # искать стикер-реакцию в сторис IG и переносить её; 0 — выключить поиск
 REACTION_SPOTS = [  # (центр x%, центр y%) по порядку предпочтения: правый низ, левый низ, правый верх, левый верх
     (80, 82), (20, 82), (80, 18), (20, 18),
 ]
@@ -222,7 +223,12 @@ def reaction_area(link_areas=None):
 
 
 
-def publish(acc, label, item, src, what, link=None):
+def reaction_zone(area):
+    """Зона стикера-реакции 🔥 в Telegram на месте, где стикер был в Instagram."""
+    return {"position": area, "type": {"type": "suggested_reaction", "reaction_type": {"type": "emoji", "emoji": "🔥"}}}
+
+
+def publish(acc, label, item, src, what, link=None, reaction=None):
     """Перекодировать и выложить в истории Telegram. link={"url", "area"} — кликабельная ссылка поверх картинки.
     -> True, если опубликовано (если Telegram не принял ссылку — выкладываем без неё)."""
     kind = "photo" if item.get("media_type") == "IMAGE" else kind_of(src)
@@ -244,7 +250,7 @@ def publish(acc, label, item, src, what, link=None):
     if link and link.get("url"):
         mask(link["url"])
         link_areas = [{"position": link.get("area") or link_lib.default_area(), "type": {"type": "link", "url": link["url"]}}]
-    react = [reaction_area(link_areas)] if REACTION else []
+    react = [reaction_zone(reaction["area"])] if (REACTION and reaction and reaction.get("area")) else []
     # Попытки по порядку: ссылка + реакция -> только ссылка -> только реакция -> без зон. Дублей не будет:
     # следующая попытка делается, только если предыдущая не опубликовала историю.
     attempts = []
@@ -282,6 +288,7 @@ def publish(acc, label, item, src, what, link=None):
         extra += " С реакцией 🔥."
     notify(acc.get("chat_id"), f"{what.capitalize()}{who} продублирован{'а' if what == 'сторис' else ''} в твои истории Telegram ✅ ({desc}).{extra}")
     publish.with_link = with_link
+    publish.with_reaction = with_reaction
     publish.story_id = (j.get("result") or {}).get("id")
     return True
 
@@ -345,7 +352,58 @@ def close_question(acc, ask, text):
                      "reply_markup": json.dumps({"inline_keyboard": []})})
 
 
-def process_stories(acc, a_st, now, label, token, ig_user_id, stories_on, answers=None):
+RX_ASK_TTL = 30 * 60  # без ответа на вопрос про реакцию за 30 минут — публикуем без реакции
+
+
+def detect_reaction_in(s, src):
+    """Стикер-реакция на кадрах сторис. -> dict reaction_lib или None."""
+    kind = "photo" if s.get("media_type") == "IMAGE" else kind_of(src)
+    try:
+        dur = float((probe(src).get("format") or {}).get("duration") or 0) if kind != "photo" else 0
+    except Exception:
+        dur = 0
+    best = None
+    for path, _t in link_lib.extract_frames(src, kind, dur):
+        d = reaction_lib.detect_reaction(path)
+        if d and (best is None or d["score"] > best["score"]):
+            best = dict(d, preview=path)
+    return best
+
+
+def ask_about_reaction(acc, label, s, src, ask_id, now, det):
+    """Похоже на стикер-реакцию, но не уверенно: спрашиваем владельца. -> запись состояния или None."""
+    prev = link_lib.mark_preview(det["preview"], det["area"], "out/rx_preview.jpg") if det.get("preview") else None
+    text = ("Похоже, в сторис из Instagram есть стикер-реакция (отмечен рамкой).\n\n"
+            "Поставить реакцию 🔥 в историю Telegram на это место?\n\n"
+            f"Если не ответишь за {RX_ASK_TTL // 60} минут — выложу без реакции.")
+    kb = {"inline_keyboard": [[{"text": "✅ Да, поставить 🔥", "callback_data": f"rx:y:{ask_id}"},
+                               {"text": "🚫 Нет", "callback_data": f"rx:n:{ask_id}"}]]}
+    data = {"chat_id": acc["chat_id"], "caption": text, "reply_markup": json.dumps(kb, ensure_ascii=False)}
+    if prev:
+        with open(prev, "rb") as f:
+            j = tg.call("sendPhoto", data, files={"photo": ("story.jpg", f, "image/jpeg")}, timeout=60)
+    else:
+        data["text"] = data.pop("caption")
+        j = tg.call("sendMessage", data)
+    if not j.get("ok"):
+        log(f"[{label}] вопрос про реакцию не отправился: " + clean(j.get("description"), 100))
+        return None
+    log(f"[{label}] похоже на стикер-реакцию, спрашиваю владельца")
+    return {"asked_at": now, "mid": (j.get("result") or {}).get("message_id"), "photo": bool(prev),
+            "c": encrypt_obj({"area": det["area"]})}
+
+
+def decide_reaction(acc, ask, ans, now):
+    """-> 'wait' | 'y' | 'n'."""
+    if ans and str(ans.get("uid")) in {str(acc.get("tg_user_id")), str(acc.get("chat_id"))} and ans.get("a") in ("y", "n"):
+        return ans["a"]
+    if now - int(ask.get("asked_at") or 0) >= RX_ASK_TTL:
+        return "n"
+    return "wait"
+
+
+
+def process_stories(acc, a_st, now, label, token, ig_user_id, stories_on, answers=None, r_prefs=None):
     answers = answers or {}
     stories = list_stories(token, ig_user_id)
     changed = False
@@ -399,10 +457,49 @@ def process_stories(acc, a_st, now, label, token, ig_user_id, stories_on, answer
                 asks[ask_id] = new_ask
                 changed = True
                 continue  # публикуем после ответа или через 30 минут
+        # --- реакция: ищем стикер-реакцию на кадре; если не уверены — спрашиваем владельца ---
+        r_asks = a_st.setdefault("reaction_asks", {})
+        r_ask = r_asks.get(ask_id)
+        reaction = None
+        if REACTION and acc.get("chat_id") and tg.token and can_encrypt():
+            if r_ask is None:
+                try:
+                    det = detect_reaction_in(s, src)
+                except Exception as e:
+                    log(f"[{label}] поиск реакции не удался: {type(e).__name__}")
+                    det = None
+                if det and det["status"] == "found":
+                    r_asks[ask_id] = {"decided": "y", "asked_at": now, "c": encrypt_obj({"area": det["area"]})}
+                    r_ask = r_asks[ask_id]
+                    changed = True
+                    log(f"[{label}] на кадре найден стикер-реакция — поставлю 🔥 на его место")
+                elif det and det["status"] == "maybe":
+                    new_r = ask_about_reaction(acc, label, s, src, ask_id, now, det)
+                    if new_r:
+                        r_asks[ask_id] = new_r
+                        r_ask = new_r
+                        changed = True
+            if r_ask is not None and "decided" not in r_ask:
+                rv = decide_reaction(acc, r_ask, (reaction_answers(acc, r_prefs)).get(ask_id), now)
+                if rv == "wait":
+                    if ask is not None and "done_wait" not in ask:
+                        pass
+                    continue  # ждём ответа владельца (до 30 минут), потом без реакции
+                r_ask["decided"] = rv
+                changed = True
+            if r_ask is not None and r_ask.get("decided") == "y":
+                try:
+                    reaction = decrypt_obj(r_ask["c"])
+                except Exception:
+                    reaction = None
         publish.with_link = False
-        if publish(acc, label, s, src, "сторис", link=link):
+        if publish(acc, label, s, src, "сторис", link=link, reaction=reaction):
             a_st["seen"][sid] = now
             changed = True
+            if r_ask is not None and r_ask.get("mid") and not r_ask.get("closed"):
+                r_ask["closed"] = True
+                close_question(acc, r_ask, "✅ Выложил историю с реакцией 🔥." if publish.with_reaction
+                               else "Выложил историю без реакции.")
             if ask:
                 ask["done"] = now
                 if verdict == "url":
@@ -477,7 +574,7 @@ def process(acc, st, now, label, prefs):
     stories_on, reels_on, reels_at = user_prefs(acc, prefs)
     a_st = st.setdefault(state_key(acc), {"seen": {}, "initialized": False, "refreshed_at": 0})
     log(f"[{label}] режим: БОЕВОЙ, перепост сторис: {'вкл' if stories_on else 'выкл'}, рилсов: {'вкл' if reels_on else 'выкл'}")
-    changed = process_stories(acc, a_st, now, label, token, ig_user_id, stories_on, link_answers(acc, prefs))
+    changed = process_stories(acc, a_st, now, label, token, ig_user_id, stories_on, link_answers(acc, prefs), prefs)
     if reels_on and reels_at:
         try:
             changed = process_reels(acc, a_st, now, label, token, ig_user_id, reels_at) or changed
