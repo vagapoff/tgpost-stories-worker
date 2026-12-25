@@ -144,7 +144,9 @@ def parse_ts(s):
 
 
 def list_reels(token, ig_user_id, since=0):
-    """Публикации аккаунта, только REELS. Листаем страницы, пока не дойдём до since (не больше 8 страниц)."""
+    """Публикации аккаунта, только REELS. Листаем все страницы (не больше 8).
+    Не останавливаемся по дате: у пробного рилса timestamp — день публикации, а в ленту он может выйти позже,
+    и старые рилсы на следующих страницах тоже нужно видеть, чтобы пометить их уже известными."""
     fields = "id,media_type,media_product_type,is_shared_to_feed,media_url,permalink,shortcode,timestamp"
     items, after = [], None
     for _ in range(8):
@@ -159,8 +161,6 @@ def list_reels(token, ig_user_id, since=0):
         items += data
         after = ((j.get("paging") or {}).get("cursors") or {}).get("after")
         if not after or not (j.get("paging") or {}).get("next") or not data:
-            break
-        if not since or parse_ts(data[-1].get("timestamp")) < since:
             break
     return [m for m in items if m.get("media_product_type") == "REELS"]
 
@@ -512,23 +512,30 @@ def process_stories(acc, a_st, now, label, token, ig_user_id, stories_on, answer
     return changed
 
 
-REELS_WATCH_SEC = 14 * 24 * 3600  # следим за рилсом не в ленте до 14 дней с публикации
+REELS_WATCH_SEC = 14 * 24 * 3600  # справочно: пробный рилс обычно выходит в ленту в пределах двух недель
+OLD_REEL_SEC = 30 * 24 * 3600  # рилс старше 30 дней с публикации не выкладываем, если его не видели вне ленты
 
 
 def process_reels(acc, a_st, now, label, token, ig_user_id, reels_at):
     """Правило Рустама: рилс появился в ленте -> выкладываем в истории; не в ленте -> ждём.
-    Считается момент появления В ЛЕНТЕ, а не дата публикации: рилс, впервые замеченный в ленте после включения
-    перепоста и ещё не выложенный, выкладываем, даже если опубликован раньше.
-    feed_base — рилсы, которые уже были в ленте на момент включения (их не трогаем).
-    reels_seen — уже выложенные в истории."""
-    media = list_reels(token, ig_user_id, since=now - REELS_WATCH_SEC)
+    Старые рилсы, которые уже были в ленте, не выкладываем.
+    feed_base — рилсы, которые уже были в ленте (их не трогаем).
+    reels_seen — уже выложенные в истории.
+    reels_off_feed — рилсы, которые мы видели вне ленты (пробные). Если такой позже появился в ленте,
+    выкладываем его даже при старой дате публикации: у пробного рилса timestamp остаётся днём публикации.
+    Рилс, которого не было ни в базе, ни среди виденных вне ленты, и который опубликован больше 30 дней назад,
+    считаем старым и в истории не выкладываем."""
+    media = list_reels(token, ig_user_id)
     posted = a_st.setdefault("reels_seen", {})
+    off_feed = a_st.setdefault("reels_off_feed", {})
     in_feed = [m for m in media if classify_reel(m) == "pick"]
     changed = False
     if a_st.get("reels_since") != reels_at or "feed_base" not in a_st:
-        if a_st.get("reels_since") != reels_at or "feed_base" not in a_st:
-            # момент включения: всё, что уже в ленте, считаем базой
-            a_st["feed_base"] = {m["id"]: now for m in in_feed}
+        # момент включения: всё, что уже в ленте, считаем базой
+        a_st["feed_base"] = {m["id"]: now for m in in_feed}
+        for m in media:
+            if classify_reel(m) == "trial":
+                off_feed[m["id"]] = now
         a_st["reels_since"] = reels_at
         changed = True
         log(f"[{label}] рилсы: база ленты зафиксирована ({len(a_st['feed_base'])})")
@@ -538,7 +545,17 @@ def process_reels(acc, a_st, now, label, token, ig_user_id, reels_at):
         if rid in posted or rid in base:
             continue
         if classify_reel(m) == "trial":
+            if rid not in off_feed:
+                off_feed[rid] = now
+                changed = True
             continue  # не в ленте: ждём, вдруг появится позже
+        ts = parse_ts(m.get("timestamp"))
+        graduated = rid in off_feed
+        if not graduated and ts and now - ts > OLD_REEL_SEC:
+            base[rid] = now
+            changed = True
+            log(f"[{label}] рилсы: старый рилс уже был в ленте, пропускаю")
+            continue
         src = "out/ig_src.bin"
         via, err = fetch_source(m, src, label)
         if not via:
@@ -550,11 +567,14 @@ def process_reels(acc, a_st, now, label, token, ig_user_id, reels_at):
             continue
         if publish(acc, label, m, src, "рилс"):
             posted[rid] = now
+            off_feed.pop(rid, None)
             changed = True
-    old = [k for k, t in posted.items() if now - int(t) > 30 * 24 * 3600]
-    for k in old:
-        del posted[k]
-    return changed or bool(old)
+    # Выложенные не забываем через 30 дней: иначе старый рилс снова стал бы «новым».
+    for k, t in list(posted.items()):
+        if now - int(t) > 30 * 24 * 3600 and k not in base:
+            base[k] = t
+            changed = True
+    return changed
 
 
 def process(acc, st, now, label, prefs):
